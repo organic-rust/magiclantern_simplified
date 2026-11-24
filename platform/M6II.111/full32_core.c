@@ -39,6 +39,7 @@ extern int _FIO_GetFileSize(const char *filename, uint32_t *size);
 #include "timer.h"
 #include "ptp.h"
 #include "patch.h"
+#include "propvalues.h"
 
 #define SEQ_STATE           0x1AB1C     /* +8 CMOS table, +0xC EngIO table */
 #define SEQ_MODE            (0x10D88 + 8)
@@ -951,8 +952,24 @@ static void full32_early_task(void)
         msleep(100);
     }
     msleep(5000);
-    if (patched && !claimed)
+    if ((patched || c33_applied) && !claimed)
     {
+        /* d8_modes isn't running (not enabled: a fresh install loads no
+         * modules).  Restored while LiveView ran, Canon took the changed
+         * sensor timing mid-stream and froze a few seconds after boot
+         * (2026-11-24, SanDisk UHS-I card: readable too late, so the boot
+         * patch went in before the card said no).  Until LiveView stops
+         * the patched LiveView is consistent; at the stop (PROP_LV_ACTION
+         * -> lv 0) Canon sets everything up again ~0.23 s later, so the
+         * tables go back within 20 ms of it. */
+        if (lv)
+        {
+            boot_log_line("not claimed by d8_modes: restored at the next LiveView stop");
+        }
+        while (lv)
+        {
+            msleep(20);
+        }
         restore_all();
         m6ii_c33_restore();
         boot_log_line("not claimed by d8_modes: restored");
