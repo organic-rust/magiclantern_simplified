@@ -19,12 +19,26 @@
  * Canon's tables.  If the card can't be
  * read before LiveView (AUTOEXEC.BIN not found), it's patched anyway.
  * d8_modes claims the patch, or restores it; unclaimed, it's restored 5 s
- * after ML has started.  See modules/d8_modes/d8_modes.c for the tables. */
+ * after ML has started.  See modules/d8_modes/d8_modes.c for the tables.
+ *
+ * Centred LiveView (d8_modes 'LiveView picture' = Centred, kept as
+ * ML/SETTINGS/d8_32c.on): Canon's 1080p LiveView takes the top 1348 rows
+ * of the 1592-row frame; the set-up below (m6ii_c33_*, shared with
+ * d8_modes) makes it take the middle.  Canon sets the first LiveView up
+ * (SapSetPath) before the card is readable on some boots (card at ~1.23
+ * s; going in then froze some starts and missed others), so it goes in
+ * with the tables, before the card says - and only before Canon's set-up
+ * (Mem1Path's height still 0).  If the card then says no, it's undone if
+ * LiveView isn't set up yet, else left consistent for d8_modes to undo
+ * while LiveView runs (as full 3:2 itself).  Its ROM geometry words go in
+ * through ML's MMU remap, which reaches core 1 (where Canon sets LiveView
+ * up) only once core 1 is ready. */
 
 #include <dryos.h>
 extern int _FIO_GetFileSize(const char *filename, uint32_t *size);
 #include "timer.h"
 #include "ptp.h"
+#include "patch.h"
 
 #define SEQ_STATE           0x1AB1C     /* +8 CMOS table, +0xC EngIO table */
 #define SEQ_MODE            (0x10D88 + 8)
@@ -300,6 +314,434 @@ void m6ii_full32_restore(void)
     snprintf(status, sizeof(status), "Canon tables restored");
 }
 
+/* 3x3 3:2 LiveView centred: input stage (SapPath entry 3) and its six
+ * development records at 1592 rows, 1080p's LiveView geometry frame 1592
+ * with the active area at y 163 (41 + 122, the middle; ROM page, MMU
+ * remap), drive mode 0's defect map (map struct +0x20, ends at 2384 x
+ * 1592) in 1080p's slot (+0x10).  Slot 16 is Canon's drive mode 0 (the
+ * full-height 3x3 read-out), so its calibration fits: HIVSHD runs Sap
+ * mode 7's parameters (switch byte for mode 3 in FUN_022eeccc) with drive
+ * mode 0's per-row (VOffset, *0x109F0 + 0x30C) and vertical-grid (Vir,
+ * *0x10D30 + 0x32C) tables in 1080p's slots (+0x2C4 / +0x2C8) - or HIVSHD
+ * bypassed (test).  Read on the camera 2026-11-24; d8_modes tested both. */
+#define C33_SAP3_H          0x0233E598  /* SapPath entry 3 (2384 x 1348): height */
+static const uint32_t c33_devrec[] = { 0x0234752C, 0x02347778, 0x02347A70, 0x02347CBC, 0x02347EB4, 0x02348100 };
+static const struct { uint32_t addr, canon, full; } c33_words[] = {
+    { 0xE14DE29C, 1348, 1592 },         /* 1080p LiveView geometry: frame height */
+    { 0xE14DE2A8,   41,  163 },         /* active area y (centred) */
+};
+#define C33_HIV_TBB         0x022EECFC  /* FUN_022eeccc switch bytes, Sap modes 2-5 */
+#define C33_HIV_TBB_CANON   0x40392A22
+#define C33_HIV_TBB_MODE7   0x40395522  /* mode 3 -> mode 7's case */
+#define C33_VOFF_DIR        0x000109F0
+#define C33_VIR_DIR         0x00010D30
+#define C33_DEFM_STRUCT     0x0001A660
+#define C33_HIV_FLAG        0x00022774  /* HIVSHD's bypass flag */
+#define C33_BYPASS          1
+#define C33_FULL            2
+
+/* LiveView white balance.  Canon's WB integration (AutoExposure::
+ * AEWBInteg, the "W" frames, buffer 0x41689A30) takes its area from the
+ * LiveView WB calibration (PROP_LV_WB fix data, *(0x8D728 + 0x120): id
+ * 0x3002C, then 0x74-byte entries from +4, one per LiveView mode: +0x30
+ * area rows - 1 << 16 | columns - 1, +0x3C..+0x58 four start / end
+ * windows with the rows in the high halves; ColorLvCaptureFstpas,
+ * 0xE075B14C -> 0xE06FA688, copies them into the WBPS register set at
+ * 0x8D728 + 0x18, redone with the gain).  Fed a taller input stage than
+ * the entry's area, it delivers nothing (buffer all zero) and auto WB runs
+ * on its ~5200 K default or keeps the last value: the centred 3x3 picture
+ * came up very warm after a boot under warm light, and centred LiveView
+ * never followed the light.  Entries: 1 = 4K (2000 x 1784), 2 = 1080p
+ * (1348 x 1192, rows 54-1334), 6 = Canon's 3:2 photo LiveView (1592,
+ * rows 46-1582).  The entry gets the frame's rows, its windows move down
+ * with the picture: auto WB measures the picture, as in Canon's mode.
+ * Tested over USB 2026-11-24 (entry 2 at 1592 rows, windows +122: buffer
+ * filled again, AWB follows the light).  Slot 0: centred 3x3 (here), 1:
+ * d8_modes' 2x2. */
+#define WBCAL_HANDLE        0x0008D728  /* WBPS register set */
+#define WBCAL_ID            0x0003002C
+static struct { uint32_t addr, old[9]; } wbcal[2];
+
+static uint32_t wbcal_entry(int k)
+{
+    uint32_t data = MEM(WBCAL_HANDLE + 0x120);  /* Canon's (uncached) pointer */
+    if (!data || MEM(data) != WBCAL_ID)
+    {
+        return 0;
+    }
+    return data + 4 + 0x74 * k;
+}
+
+int m6ii_wbcal_state(int slot)
+{
+    return slot >= 0 && slot < COUNT(wbcal) && wbcal[slot].addr;
+}
+
+/* entry k: Canon's area `area` -> `rows` rows, windows `shift` rows down;
+ * checked first.  1 if applied (or already), 0 if not (not loaded yet /
+ * not as expected) */
+int m6ii_wbcal_apply(int slot, int k, uint32_t area, int rows, int shift)
+{
+    if (slot < 0 || slot >= COUNT(wbcal))
+    {
+        return 0;
+    }
+    if (wbcal[slot].addr)
+    {
+        return 1;
+    }
+    uint32_t e = wbcal_entry(k);
+    if (!e || MEM(e + 0x30) != area || (int) (area >> 16) + 1 > rows)
+    {
+        return 0;
+    }
+    for (int j = 0; j < 4; j++)
+    {
+        uint32_t s = MEM(e + 0x3C + 8 * j), t = MEM(e + 0x40 + 8 * j);
+        if ((s >> 16) > (t >> 16) || (int) (t >> 16) + shift >= rows)
+        {
+            return 0;
+        }
+    }
+    wbcal[slot].old[0] = MEM(e + 0x30);
+    for (int j = 0; j < 8; j++)
+    {
+        wbcal[slot].old[1 + j] = MEM(e + 0x3C + 4 * j);
+    }
+    /* the area first (Canon's windows fit it), then the windows */
+    MEM(e + 0x30) = (uint32_t) (rows - 1) << 16 | (area & 0xFFFF);
+    for (int j = 0; j < 8; j++)
+    {
+        MEM(e + 0x3C + 4 * j) = wbcal[slot].old[1 + j] + ((uint32_t) shift << 16);
+    }
+    wbcal[slot].addr = e;
+    return 1;
+}
+
+void m6ii_wbcal_restore(int slot)
+{
+    if (!m6ii_wbcal_state(slot))
+    {
+        return;
+    }
+    uint32_t e = wbcal[slot].addr;
+    /* the windows first (Canon's fit both areas), then the area */
+    for (int j = 0; j < 8; j++)
+    {
+        MEM(e + 0x3C + 4 * j) = wbcal[slot].old[1 + j];
+    }
+    MEM(e + 0x30) = wbcal[slot].old[0];
+    wbcal[slot].addr = 0;
+}
+
+#define C33_WB_ENTRY        2
+#define C33_WB_AREA         0x054304A7  /* 1348 x 1192 */
+
+extern int mmu_reserve_remap_pages(int n);
+static int c33_applied = 0;
+static uint32_t c33_map_st, c33_map_canon, c33_map_ours;
+static uint32_t c33_voff_dir, c33_vir_dir;
+static uint32_t c33_voff_canon[6], c33_vir_canon[6];
+static char c33_status[64] = "";
+
+int m6ii_c33_state(void)
+{
+    return c33_applied;
+}
+
+const char *m6ii_c33_status(void)
+{
+    return c33_status;
+}
+
+/* 1 if everything the set-up needs is loaded and as expected */
+static int c33_ready(int mode)
+{
+    if (MEM(C33_SAP3_H) != 1348)
+    {
+        snprintf(c33_status, sizeof(c33_status), "SapPath entry not as expected");
+        return 0;
+    }
+    for (int i = 0; i < COUNT(c33_devrec); i++)
+    {
+        if (MEM(c33_devrec[i]) != 1348)
+        {
+            snprintf(c33_status, sizeof(c33_status), "development records not as expected");
+            return 0;
+        }
+    }
+    if (MEM(C33_HIV_TBB) != C33_HIV_TBB_CANON)
+    {
+        snprintf(c33_status, sizeof(c33_status), "HIVSHD code not as expected");
+        return 0;
+    }
+    uint32_t st = MEM(C33_DEFM_STRUCT);
+    if (!st || !MEM(st + 0x10) || !MEM(st + 0x20))
+    {
+        snprintf(c33_status, sizeof(c33_status), "no defect maps yet");
+        return 0;
+    }
+    if (mode == C33_FULL)
+    {
+        uint32_t vd = MEM(C33_VOFF_DIR), rd = MEM(C33_VIR_DIR);
+        if (!vd || !rd)
+        {
+            snprintf(c33_status, sizeof(c33_status), "no calibration directories yet");
+            return 0;
+        }
+        for (int i = 0; i < 6; i++)
+        {
+            if (!MEM(vd + 0x2C4 + 4 * i) || !MEM(vd + 0x30C + 4 * i) ||
+                !MEM(rd + 0x2C8 + 4 * i) || !MEM(rd + 0x32C + 4 * i))
+            {
+                snprintf(c33_status, sizeof(c33_status), "calibration tables missing");
+                return 0;
+            }
+        }
+    }
+    else if (MEM(C33_HIV_FLAG) != 0)
+    {
+        snprintf(c33_status, sizeof(c33_status), "HIVSHD bypass flag in use");
+        return 0;
+    }
+    return 1;
+}
+
+/* the RAM words of an applied set-up Canon has written over since */
+static int c33_overwritten(void)
+{
+    if (!c33_applied)
+    {
+        return 0;
+    }
+    int n = (MEM(C33_SAP3_H) != 1592) + (MEM(c33_map_st + 0x10) != c33_map_ours);
+    for (int i = 0; i < COUNT(c33_devrec); i++)
+    {
+        n += MEM(c33_devrec[i]) != 1592;
+    }
+    if (c33_applied == C33_FULL)
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            n += MEM(c33_voff_dir + 0x2C4 + 4 * i) != MEM(c33_voff_dir + 0x30C + 4 * i);
+            n += MEM(c33_vir_dir + 0x2C8 + 4 * i) != MEM(c33_vir_dir + 0x32C + 4 * i);
+        }
+    }
+    return n;
+}
+
+/* boot only, before LiveView starts: Canon redoes some tables while it
+ * sets movie mode up (1.0-1.9 s); whatever it wrote over goes back to
+ * ours, re-read from Canon's current values (its maps / tables may have
+ * moved).  Returns how many words. */
+static int c33_reassert(void)
+{
+    if (!c33_applied)
+    {
+        return 0;
+    }
+    int n = 0;
+    if (MEM(C33_SAP3_H) != 1592)
+    {
+        MEM(C33_SAP3_H) = 1592;
+        n++;
+    }
+    for (int i = 0; i < COUNT(c33_devrec); i++)
+    {
+        if (MEM(c33_devrec[i]) != 1592)
+        {
+            MEM(c33_devrec[i]) = 1592;
+            n++;
+        }
+    }
+    uint32_t st = MEM(C33_DEFM_STRUCT);
+    if (st && (st != c33_map_st || MEM(st + 0x10) != c33_map_ours))
+    {
+        c33_map_st = st;
+        if (MEM(st + 0x10) != MEM(st + 0x20))
+        {
+            c33_map_canon = MEM(st + 0x10);
+        }
+        c33_map_ours = MEM(st + 0x20);
+        MEM(st + 0x10) = c33_map_ours;
+        n++;
+    }
+    if (c33_applied == C33_FULL)
+    {
+        uint32_t vd = MEM(C33_VOFF_DIR), rd = MEM(C33_VIR_DIR);
+        for (int i = 0; vd && rd && i < 6; i++)
+        {
+            if (MEM(vd + 0x2C4 + 4 * i) != MEM(vd + 0x30C + 4 * i))
+            {
+                c33_voff_canon[i] = MEM(vd + 0x2C4 + 4 * i);
+                MEM(vd + 0x2C4 + 4 * i) = MEM(vd + 0x30C + 4 * i);
+                n++;
+            }
+            if (MEM(rd + 0x2C8 + 4 * i) != MEM(rd + 0x32C + 4 * i))
+            {
+                c33_vir_canon[i] = MEM(rd + 0x2C8 + 4 * i);
+                MEM(rd + 0x2C8 + 4 * i) = MEM(rd + 0x32C + 4 * i);
+                n++;
+            }
+        }
+        c33_voff_dir = vd;
+        c33_vir_dir = rd;
+    }
+    return n;
+}
+
+/* the white balance area (see WBCAL): with the rest, or later once Canon
+ * has loaded the calibration (boot); 1 if it went in now */
+static int c33_wb_try(void)
+{
+    if (!c33_applied || m6ii_wbcal_state(0))
+    {
+        return 0;
+    }
+    int shift = (int) c33_words[1].full - (int) c33_words[1].canon;    /* the picture's: 122 */
+    if (!m6ii_wbcal_apply(0, C33_WB_ENTRY, C33_WB_AREA, 1592, shift))
+    {
+        return 0;
+    }
+    snprintf(c33_status, sizeof(c33_status), c33_applied == C33_FULL ? "centred, drive mode 0 shading, WB area" : "centred, HIVSHD bypassed, WB area");
+    return 1;
+}
+
+/* for d8_modes while LiveView runs centred: pieces still waiting */
+int m6ii_c33_poll(void)
+{
+    return c33_wb_try();
+}
+
+void m6ii_c33_restore(void)
+{
+    if (!c33_applied)
+    {
+        return;
+    }
+    m6ii_wbcal_restore(0);
+    if (c33_applied == C33_FULL)
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            MEM(c33_voff_dir + 0x2C4 + 4 * i) = c33_voff_canon[i];
+            MEM(c33_vir_dir + 0x2C8 + 4 * i) = c33_vir_canon[i];
+        }
+        unpatch_memory(C33_HIV_TBB);
+    }
+    else
+    {
+        MEM(C33_HIV_FLAG) = 0;
+    }
+    MEM(c33_map_st + 0x10) = c33_map_canon;
+    for (int i = 0; i < COUNT(c33_devrec); i++)
+    {
+        MEM(c33_devrec[i]) = 1348;
+    }
+    MEM(C33_SAP3_H) = 1348;
+    for (int i = 0; i < COUNT(c33_words); i++)
+    {
+        unpatch_memory(c33_words[i].addr);
+    }
+    c33_applied = 0;
+    snprintf(c33_status, sizeof(c33_status), "Canon's back");
+}
+
+/* 1 if applied (or already); 0 with c33_status saying why not.  Order,
+ * for a LiveView set-up starting part-way (boot): HIVSHD's switch first
+ * (core 1 is held while code is patched; mode 7's parameters on a
+ * 1348-row chain only read part of a table), then the input stage and
+ * development heights, then the geometry (RawPro reads it later in the
+ * start), then the defect map and calibration pointers (read at the start
+ * / every frame). */
+int m6ii_c33_apply(int mode)
+{
+    if (c33_applied)
+    {
+        return c33_applied == mode;
+    }
+    if (!c33_ready(mode))
+    {
+        return 0;
+    }
+    int err = 0;
+    if (mode == C33_FULL)
+    {
+        struct patch t = {
+            .addr = (uint8_t *) C33_HIV_TBB,
+            .old_value = C33_HIV_TBB_CANON,
+            .new_value = C33_HIV_TBB_MODE7,
+            .size = 4,
+            .description = "M6II: HIVSHD 1080p -> mode 7",
+            .is_instruction = 1,
+        };
+        err = apply_patches(&t, 1);
+        if (err)
+        {
+            snprintf(c33_status, sizeof(c33_status), "HIVSHD patch FAILED %x", err);
+            return 0;
+        }
+    }
+    MEM(C33_SAP3_H) = 1592;
+    for (int i = 0; i < COUNT(c33_devrec); i++)
+    {
+        MEM(c33_devrec[i]) = 1592;
+    }
+    struct patch p[COUNT(c33_words)];
+    for (int i = 0; i < COUNT(c33_words); i++)
+    {
+        p[i] = (struct patch) {
+            .addr = (uint8_t *) c33_words[i].addr,
+            .old_value = c33_words[i].canon,
+            .new_value = c33_words[i].full,
+            .size = 4,
+            .description = "M6II: 1080p LiveView geometry, centred 3:2",
+            .is_instruction = 0,
+        };
+    }
+    mmu_reserve_remap_pages(1);
+    err = apply_patches(p, COUNT(c33_words));
+    if (err)
+    {
+        /* back as it was, heights first */
+        for (int i = 0; i < COUNT(c33_devrec); i++)
+        {
+            MEM(c33_devrec[i]) = 1348;
+        }
+        MEM(C33_SAP3_H) = 1348;
+        if (mode == C33_FULL)
+        {
+            unpatch_memory(C33_HIV_TBB);
+        }
+        snprintf(c33_status, sizeof(c33_status), "geometry patch FAILED %x", err);
+        return 0;
+    }
+    c33_map_st = MEM(C33_DEFM_STRUCT);
+    c33_map_canon = MEM(c33_map_st + 0x10);
+    c33_map_ours = MEM(c33_map_st + 0x20);
+    MEM(c33_map_st + 0x10) = c33_map_ours;
+    if (mode == C33_FULL)
+    {
+        c33_voff_dir = MEM(C33_VOFF_DIR);
+        c33_vir_dir = MEM(C33_VIR_DIR);
+        for (int i = 0; i < 6; i++)
+        {
+            c33_voff_canon[i] = MEM(c33_voff_dir + 0x2C4 + 4 * i);
+            c33_vir_canon[i] = MEM(c33_vir_dir + 0x2C8 + 4 * i);
+            MEM(c33_voff_dir + 0x2C4 + 4 * i) = MEM(c33_voff_dir + 0x30C + 4 * i);
+            MEM(c33_vir_dir + 0x2C8 + 4 * i) = MEM(c33_vir_dir + 0x32C + 4 * i);
+        }
+    }
+    else
+    {
+        MEM(C33_HIV_FLAG) = 1;
+    }
+    c33_applied = mode;
+    snprintf(c33_status, sizeof(c33_status), mode == C33_FULL ? "centred, drive mode 0 shading, WB area waiting" : "centred, HIVSHD bypassed, WB area waiting");
+    c33_wb_try();
+    return 1;
+}
+
 static volatile int claimed = 0;
 
 /* the module is enabled and keeps the early patch */
@@ -308,7 +750,7 @@ void m6ii_full32_claim(void)
     claimed = 1;
 }
 
-static char boot_log[320];
+static char boot_log[640];
 static volatile uint32_t boot_log_len = 0;
 
 static void boot_log_line(const char *what)
@@ -334,6 +776,12 @@ static int full32_enabled_on_card(void)
         return -1;
     }
     return file_exists("B:/ML/SETTINGS/d8_modes.en") && file_exists("B:/ML/SETTINGS/d8_32.on");
+}
+
+/* d8_modes keeps this while 'LiveView picture' = Centred in 3x3 3:2 */
+static int centred_on_card(void)
+{
+    return file_exists("B:/ML/SETTINGS/d8_32c.on");
 }
 
 /* What patch_tables would change.  At ~211 ms that is 24 values (the
@@ -371,15 +819,25 @@ static int overwritten(void)
 static void full32_early_task(void)
 {
     int want = -1, last_count = -2, last_over = 0;
-    char line[48];
+    int want_c33 = -1, last_c33 = 0, setup_logged = 0;
+    char line[64];
     /* until LiveView starts (or 5 s): patch when the tables hold exactly
      * the base values, undo it if the card says full 3:2 is off */
     for (int i = 0; i < 1000; i++)
     {
-        /* Canon's Mem1 state (RAM; the EDMAC block may be unpowered) */
-        if (MEM(MEM1_STATE + 0x58) && MEM(MEM1_STATE + 0x1C))
+        /* Canon's Mem1 state (RAM; the EDMAC block may be unpowered):
+         * the height is written at the end of SapSetPath = LiveView set up */
+        int setup = MEM(MEM1_STATE + 0x1C) != 0;
+        if (setup && !setup_logged)
         {
-            boot_log_line(patched ? "LiveView started, patched" : "LiveView started, not patched");
+            boot_log_line(!c33_applied ? "LiveView set up" : m6ii_wbcal_state(0) ? "LiveView set up, centred, WB area in" : "LiveView set up, centred, WB area waiting");
+            setup_logged = 1;
+        }
+        if (MEM(MEM1_STATE + 0x58) && setup)
+        {
+            boot_log_line(!patched ? "LiveView started, not patched" :
+                          !c33_applied ? "LiveView started, patched" :
+                          m6ii_wbcal_state(0) ? "LiveView started, patched, centred, WB area in" : "LiveView started, patched, centred, WB area waiting");
             break;
         }
         if (want < 0)
@@ -388,14 +846,31 @@ static void full32_early_task(void)
             if (want >= 0)
             {
                 boot_log_line(want ? "card: full 3:2 on" : "card: full 3:2 off");
+                want_c33 = want && centred_on_card();
+                if (want_c33)
+                {
+                    boot_log_line("card: centred");
+                }
             }
         }
         if (!want)
         {
-            if (patched)
+            if (setup)
             {
-                restore_all();
-                boot_log_line("restored (full 3:2 off)");
+                /* the first LiveView already has them, consistently */
+                if (patched || c33_applied)
+                {
+                    boot_log_line("full 3:2 off, LiveView set up: left to d8_modes");
+                }
+            }
+            else
+            {
+                if (patched)
+                {
+                    restore_all();
+                    boot_log_line("restored (full 3:2 off)");
+                }
+                m6ii_c33_restore();
             }
             break;
         }
@@ -417,6 +892,39 @@ static void full32_early_task(void)
         }
         else
         {
+            /* centred, with the tables and before Canon's set-up (the card
+             * decides later); core 1 must be ready for the MMU remap to
+             * reach it; each piece is checked loaded first */
+            extern uint32_t is_cpu1_ready;
+            if (want_c33 == 0 && c33_applied && !setup)
+            {
+                m6ii_c33_restore();
+                boot_log_line("centring undone (card)");
+            }
+            if (want_c33 != 0 && !c33_applied && !setup && is_cpu1_ready)
+            {
+                if (m6ii_c33_apply(C33_FULL))
+                {
+                    boot_log_line(m6ii_wbcal_state(0) ? "centred, WB area in" : "centred, WB area waiting");
+                }
+                else if (!last_c33)
+                {
+                    snprintf(line, sizeof(line), "centred: waiting (%s)", c33_status);
+                    boot_log_line(line);
+                    last_c33 = 1;
+                }
+            }
+            /* the white balance area once Canon has loaded its calibration */
+            if (c33_wb_try())
+            {
+                boot_log_line("centred: WB area in");
+            }
+            if (c33_overwritten())
+            {
+                int c = c33_reassert();
+                snprintf(line, sizeof(line), "centred: Canon wrote over %d values, ours again", c);
+                boot_log_line(line);
+            }
             int over = overwritten();
             if (over != last_over)
             {
@@ -446,6 +954,7 @@ static void full32_early_task(void)
     if (patched && !claimed)
     {
         restore_all();
+        m6ii_c33_restore();
         boot_log_line("not claimed by d8_modes: restored");
     }
 }

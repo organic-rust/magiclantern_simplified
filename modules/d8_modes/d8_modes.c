@@ -846,77 +846,136 @@ static volatile int d8_vsync_ms = 0;
  * readout that hangs LiveView's start would otherwise hang every boot */
 #define LV_SEEN (d8_vsync_ms != 0)
 
-/* LiveView picture centred for 2x2 3:2 (test): the development path's
- * first block (ROM 0xE15EEBAA = RAM 0x022F0052, from SapSetPath) fills a
- * struct {.., +4 x0, +8 w, +12 y0, +16 h} and writes the rectangle
- * D04130F8 = size - 1 (from the SapPath entry's height), D04130FC =
- * start (y0, x0), hard-coded (0, 0), and D0413100 = end (h, w): the
- * picture is the frame's top 2000 rows.  Writing the start live froze
- * LiveView; so Canon's RAM code is patched instead, for the next
- * LiveView start: start row 178 (movs r0, #178 for ldrh r0, [r5, #12]),
- * end row 2178 (struct +16 loaded from a spare word holding 2178, for
- * the height: ldr r0, [r0, #124] for [r0, #4]); the size stays 2000.
- * The spare word: SapPath entry 8's 4th word (2384 x 196, a mode our
- * modes don't run), 124 bytes past 4K's entry - the farthest that load
- * reaches.  4K's own 4th word (first try) froze LiveView: SapSetPath
- * also hands words 3 and 4 on as an offset (FUN_e1584596).  Even start
- * row: Bayer order.  Not saved. */
-#define LVC_ENTRY_W3        0x0233E5F0  /* SapPath entry 8, 4th word (0) */
-#define LVC_Y               178
-static int lvc_test = 0;                /* menu, not saved */
-static int lvc_patched = 0;
+/* LiveView picture centred for 2x2 3:2 (test).  Canon's LiveView front
+ * end (LiveViewDrive's SAP chain, notes/sensor-readout.md 2026-11-23):
+ * HEAD -> KIDS -> CHOFF -> CHGAIN -> YOSSIE -> DEGEEN28_1 -> HIVSHD ->
+ * DEGEEN32 -> {RSHD -> DITHER -> SapWin28 unit 1} and {SapWin28 unit 2
+ * -> DEFOE}: both chain outputs leave through a window.  The stages take
+ * their size from the mode's SapPath entry (RAM 0x0233E564 + 16 * mode;
+ * 4K = 1, 3568 x 2000), so the chain processes the frame's top 2000 rows
+ * and every window reaching past row 2000 waited for rows that never came
+ * (the October test moved only unit 1).  Mem1 takes the frame from HEAD,
+ * before the chain: none of this touches the recording.
+ * Here the chain runs at the 3:2 height (4K entry 2000 -> R) and both
+ * windows crop it back to 2000 rows: A rows 0-1999 (Canon's windows - does
+ * the chain run tall?), B rows 178-2177 (centred; even start for the
+ * Bayer order).  Everything after the windows keeps Canon's 4K sizes.
+ * The window drivers (SapWin28_2 RAM 0x022F0052, SapWin28_3 0x022F01CA,
+ * identical code) write D0413000 + 0x84 + unit * 0x50 + 0x24 size,
+ * + 0x28 start (y, x), + 0x2C end (h, w) from the entry.  Patched: end
+ * from entry 8's 4th word (ldr r0, [r0, #124]), size from its 3rd word
+ * (ldr r0, [r0, #120]; entry 8 = 2384 x 196, a mode ours don't run - its
+ * words 3/4 are Mem1Path's size for window taps only), start movs r0, #Y.
+ * Needs the 3:2 defect map (the DEGEEN stages walk it over the whole
+ * frame): turned on with the test if it was off.  A and B both froze
+ * (2026-11-23); A0 = the patched drivers with Canon's values (chain 2000,
+ * windows 0-1999) checks the patch itself.  With the shading stages
+ * bypassed A ran and B froze: B's start row and the windows it moves are
+ * menu choices (Canon never starts a window past (0, 0)); unit 2's end
+ * comes from entry 7's 4th word (ldr r0, [r0, #108]), so the two units
+ * can differ.  Not saved. */
+#define LVC_SAP_4K_H        0x0233E578  /* SapPath entry 1 (4K): height */
+#define LVC_ENTRY8_W3       0x0233E5EC  /* SapPath entry 8, 3rd word (0): window size */
+#define LVC_ENTRY8_W4       0x0233E5F0  /* SapPath entry 8, 4th word (0): unit 1's end */
+#define LVC_ENTRY7_W4       0x0233E5E0  /* SapPath entry 7, 4th word (0): unit 2's end (+108) */
+#define LVC_ROWS            2000        /* window height: Canon's 4K */
+#define LVC_WIN1            0x0002297C  /* SapWin28_2's list struct (RAM literal 0x022F014C) */
+#define LVC_WIN2            0x000229BC  /* SapWin28_3's (0x022F02C4) */
+enum { LVC_OFF, LVC_CONTROL, LVC_TOP, LVC_CENTRE };
+static const char *lvc_name[] = { "OFF", "A0", "A", "B" };
+static int lvc_test = LVC_OFF;          /* menu, not saved */
+static int lvc_patched = LVC_OFF;       /* the variant applied */
+static int lvc_map_on = 0;              /* the test turned the 3:2 defect map on */
+static int lvc_logged = 0;              /* windows logged since the last LiveView start */
+static int lvc_y_idx = 0;               /* menu: B's start row */
+static const int lvc_y_rows[] = { 178, 128, 64, 32, 16, 8, 2 };
+enum { LVC_UNITS_BOTH, LVC_UNIT1, LVC_UNIT2 };
+static int lvc_units = LVC_UNITS_BOTH;  /* menu: the windows B moves */
+static int lvc_patched_y1 = -1, lvc_patched_y2 = -1;
 static const struct { uint32_t addr, canon, patched; } lvc_code[] = {
-    { 0x022F0068, 0x68402102, 0x6FC02102 },     /* +16 from entry +124 */
-    { 0x022F009C, 0x89A86048, 0x20B26048 },     /* start row: movs r0, #178 */
+    { 0x022F0068, 0x68402102, 0x6FC02102 },     /* unit 1 end: ldr r0, [r0, #124] */
+    { 0x022F0084, 0xEB028880, 0xEB026F80 },     /* unit 1 size: ldr r0, [r0, #120] */
+    { 0x022F009C, 0x89A86048, 0x20006048 },     /* unit 1 start: movs r0, #Y */
+    { 0x022F01E0, 0x68402102, 0x6EC02102 },     /* unit 2 end: ldr r0, [r0, #108] */
+    { 0x022F01FC, 0xEB028880, 0xEB026F80 },     /* unit 2 size */
+    { 0x022F0214, 0x89A86048, 0x20006048 },     /* unit 2 start */
 };
+#define LVC_IS_START(i)     ((i) % 3 == 2)      /* movs r0, #Y: imm8 in the upper halfword */
 
-static void lvc_apply(int on)
+/* y1 < 0: Canon's values */
+static void lvc_data(int y1, int y2, int rows)
 {
-    if (on == lvc_patched)
+    MEM(LVC_SAP_4K_H)  = y1 < 0 ? 2000 : rows;
+    MEM(LVC_ENTRY8_W3) = y1 < 0 ? 0 : LVC_ROWS;
+    MEM(LVC_ENTRY8_W4) = y1 < 0 ? 0 : y1 + LVC_ROWS;
+    MEM(LVC_ENTRY7_W4) = y1 < 0 ? 0 : y2 + LVC_ROWS;
+}
+
+/* the start rows of units 1 and 2 for a variant */
+static void lvc_rows(int mode, int *y1, int *y2)
+{
+    int y = (mode == LVC_CENTRE) ? lvc_y_rows[COERCE(lvc_y_idx, 0, COUNT(lvc_y_rows) - 1)] : 0;
+    *y1 = (lvc_units == LVC_UNIT2) ? 0 : y;
+    *y2 = (lvc_units == LVC_UNIT1) ? 0 : y;
+}
+
+static void lvc_apply(int mode, int rows_tall)
+{
+    int y1 = 0, y2 = 0;
+    lvc_rows(mode, &y1, &y2);
+    if (mode == lvc_patched && (mode == LVC_OFF || (y1 == lvc_patched_y1 && y2 == lvc_patched_y2)))
     {
         return;
     }
-    if (!on)
+    if (lvc_patched)
     {
         for (int i = 0; i < COUNT(lvc_code); i++)
         {
             unpatch_memory(lvc_code[i].addr);
         }
-        MEM(LVC_ENTRY_W3) = 0;
-        lvc_patched = 0;
-        tl("LiveView centre: Canon's code back");
-        return;
+        lvc_data(-1, -1, 0);
+        lvc_patched = LVC_OFF;
+        tl("LiveView centre: Canon's front end back");
     }
-    if (MEM(LVC_ENTRY_W3) != 0 || MEM(0x0233E578) != 2000)
+    if (mode == LVC_OFF)
     {
-        tl("LiveView centre: SapPath entry not as expected");
-        lvc_test = 0;
         return;
     }
+    if (MEM(LVC_SAP_4K_H) != 2000 || MEM(LVC_ENTRY8_W3) != 0 || MEM(LVC_ENTRY8_W4) != 0 || MEM(LVC_ENTRY7_W4) != 0)
+    {
+        tl("LiveView centre: SapPath entries not as expected, left alone");
+        lvc_test = LVC_OFF;
+        return;
+    }
+    int rows = (mode == LVC_CONTROL) ? 2000 : rows_tall;
     struct patch p[COUNT(lvc_code)];
     for (int i = 0; i < COUNT(lvc_code); i++)
     {
         p[i] = (struct patch) {
             .addr = (uint8_t *) lvc_code[i].addr,
             .old_value = lvc_code[i].canon,
-            .new_value = lvc_code[i].patched,
+            .new_value = lvc_code[i].patched | (LVC_IS_START(i) ? (uint32_t) (i < 3 ? y1 : y2) << 16 : 0),
             .size = 4,
-            .description = "d8_modes: LiveView centre (dev window start / end)",
+            .description = "d8_modes: LiveView centre (SAP windows)",
             .is_instruction = 1,
         };
     }
-    MEM(LVC_ENTRY_W3) = LVC_Y + 2000;
+    lvc_data(y1, y2, rows);
     int err = apply_patches(p, COUNT(lvc_code));
-    char msg[80];
-    snprintf(msg, sizeof(msg), "LiveView centre: code patched: %s %x (applies at the next LiveView start)", err ? "FAILED" : "ok", err);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "LiveView centre %s: front end %d rows, window 1 rows %d-%d, window 2 %d-%d: %s %x (next LiveView start)",
+             lvc_name[mode], rows, y1, y1 + LVC_ROWS - 1, y2, y2 + LVC_ROWS - 1, err ? "FAILED" : "ok", err);
     tl(msg);
     if (err)
     {
-        MEM(LVC_ENTRY_W3) = 0;
-        lvc_test = 0;
+        lvc_data(-1, -1, 0);
+        lvc_test = LVC_OFF;
         return;
     }
-    lvc_patched = 1;
+    lvc_patched = mode;
+    lvc_patched_y1 = y1;
+    lvc_patched_y2 = y2;
+    lvc_logged = 1;                     /* log at the next start, not this one */
 }
 
 /* Defect map for 2x2 3:2 (test): Canon's LiveView defect navigator
@@ -1057,13 +1116,6 @@ static void defm_step(void)
         defm_saved = 0;
         tl("defect map test: Canon's 4K Tune map back");
     }
-}
-
-/* in the task: with the 2x2 3:2 read-out; the code runs only at a
- * LiveView start, so patching while LiveView runs is safe */
-static void lvc_step(void)
-{
-    lvc_apply(lvc_test && ro_patched == RO_2X2_32 && ro_R == 2358);
 }
 
 static unsigned int d8_vsync(unsigned int ctx)
@@ -1304,23 +1356,76 @@ static void tl(const char *what)
  * the patch applied froze, the one where it failed (MMU page taken)
  * didn't.  Step 1 now remaps the page with Canon's value unchanged, to
  * tell the remap from the height.  Steps: 1 remap only, 2 frame, 3 +
- * active area, 4 + dump / vector buffer sizes, 5 + output (all) */
+ * active area, 4 + dump / vector buffer sizes, 5 + output (all).
+ * 6 "Frame, centred" (2026-11-23): the front end's two output windows
+ * can't start past row 0 (window 1 froze even at 2), so the picture is
+ * centred in RawPro instead - frame 2358 (step 2) with the active area's
+ * y 41 -> 219 (+178, Canon's odd parity), everything after RawPro at
+ * Canon's 4K sizes.  Needs the shading stages bypassed ('Front-end
+ * bypass' = Shading): HIVSHD froze the tall front end.  Steps 2+ turn
+ * the 3:2 defect map on. */
 extern WEAK_FUNC(ret_0) int mmu_reserve_remap_pages(int n);
 static int lv32_test = 0;               /* menu, not saved: the step */
 static int lv32_patched = 0;            /* the step applied */
-static const struct { uint32_t addr, canon, full; int step; } lv32_words[] = {
-    { 0xE14DE230,    2,    2, 1 },      /* 4K geometry +0x1C: unchanged (remap only) */
-    { 0xE14DE218, 2000, 2358, 2 },      /* 4K geometry: frame height */
-    { 0xE14DE22C, 1958, 2316, 3 },      /* active area height (y 41) */
-    { 0xE14DE23C, 1958, 2316, 3 },      /* its second copy */
-    { 0xE14DDF7C, 1958, 2316, 4 },      /* dump size table (3488 x ..) */
-    { 0xE14DDF8C, 1958, 2316, 4 },
-    { 0xE14DE054,  976, 1154, 4 },      /* vector output (1740 x ..) */
-    { 0xE14DE064,  976, 1154, 4 },
-    { 0xE14DE444,    3,    4, 5 },      /* output: y offset in the active area */
-    { 0xE14DE44C, 1952, 2308, 5 },      /* output height (3480 wide) */
-    { 0xE14DE474, 1952, 2308, 5 },      /* its second copy */
+/* which steps (bit n = step n) change each word */
+#define LV32_S(a, b)        (((1 << ((b) + 1)) - 1) & ~((1 << (a)) - 1))   /* steps a..b */
+#define LV32_CENTRED        6
+static const struct { uint32_t addr, canon, full; uint32_t steps; } lv32_words[] = {
+    { 0xE14DE230,    2,    2, LV32_S(1, 6) },   /* 4K geometry +0x1C: unchanged (remap only) */
+    { 0xE14DE218, 2000, 2358, LV32_S(2, 6) },   /* 4K geometry: frame height */
+    { 0xE14DE224,   41,  219, 1 << 6 },         /* active area y (centred) */
+    { 0xE14DE22C, 1958, 2316, LV32_S(3, 5) },   /* active area height (y 41) */
+    { 0xE14DE23C, 1958, 2316, LV32_S(3, 5) },   /* its second copy */
+    { 0xE14DDF7C, 1958, 2316, LV32_S(4, 5) },   /* dump size table (3488 x ..) */
+    { 0xE14DDF8C, 1958, 2316, LV32_S(4, 5) },
+    { 0xE14DE054,  976, 1154, LV32_S(4, 5) },   /* vector output (1740 x ..) */
+    { 0xE14DE064,  976, 1154, LV32_S(4, 5) },
+    /* output height (3480 wide) at Canon's y offset 3 in the active area:
+     * 3 + 2310 + 3 = 2316.  (y 4 / 2308 gave a green, desaturated
+     * picture: an even offset moves the Bayer phase one row) */
+    { 0xE14DE44C, 1952, 2310, LV32_S(5, 5) },
+    { 0xE14DE474, 1952, 2310, LV32_S(5, 5) },   /* its second copy */
 };
+static int lv32_map_on = 0;             /* steps 2+ turned the 3:2 defect map on */
+
+/* LiveView picture for 2x2 3:2 (saved, Sensor mode menu): Canon's LiveView
+ * shows the read-out's top 2000 rows; Centred shows the middle - Canon's
+ * 4K framing - with 'Frame, centred' (front end and RawPro at 2358 rows,
+ * RawPro's active area at y 219), HIVSHD's padded per-row tables and
+ * shifted grid, and the 3:2 defect map (tested 2026-11-24).  Recording is
+ * unaffected: Mem1 takes the frame from HEAD, before all of this.
+ * Timing: Canon sets the front end up (SapSetPath, HIVSHD's parameters)
+ * ~0.23 s after LiveView stops, before d8_modes sees the stop and applies
+ * a newly chosen readout.  So this follows the readout the next start will
+ * use (Sensor mode + Readout), going in or out only while LiveView runs -
+ * never while it's stopped, mid-restart.  At start it goes in with the
+ * readout, before d8_modes' 1080p -> 4K request restarts LiveView.  The
+ * test entries override it. */
+static CONFIG_INT("d8.lvpic", lvpic, 1);
+static int lvpic_failed = 0;            /* 'Frame, centred' didn't apply: not retried this session */
+
+/* 1: centred for the coming LiveView start, 0: not, -1: leave as it is.
+ * Out as soon as the next start won't be 2x2 3:2 (always safe: Canon's
+ * top view); in only once the 3:2 readout is in the slot's tables too -
+ * a tall front end with Canon's 2000-row read-out (a missed quick menu
+ * trip) would freeze.  A readout changed while LiveView runs in 2x2 then
+ * centres one LiveView restart later. */
+static int lvpic_target(void)
+{
+    if (LV_STOPPED)
+    {
+        return -1;
+    }
+    if (!lvpic || lvpic_failed || lvc_test || d8_readout_code() != RO_2X2_32)
+    {
+        return 0;
+    }
+    if (ro_patched != RO_2X2_32 || ro_R != 2358)
+    {
+        return -1;
+    }
+    return 1;
+}
 
 /* RAM tables (Canon's RAM code copy, ROM 0xE157EB58 -> 0x02280000):
  * SapSetPath (LiveViewDrive::SapPath.c, RAM 0x022C5BA4) takes the mode's
@@ -1341,7 +1446,61 @@ static const struct { uint32_t addr, canon, full; int step; } lv32_ram[] = {
 };
 static int lv32_ram_patched = 0;
 
-static void lv32_ram_apply(int step)
+/* White balance with the tall front end (steps 2+): Canon's WB
+ * integration takes its area from the LiveView WB calibration entry (4K:
+ * entry 1, 2000 x 1784); fed 2358 rows it delivers nothing and auto WB
+ * holds the value of the 1080p LiveView before (or its ~5200 K default).
+ * The entry gets 2358 rows, its windows move down with the picture
+ * (centred: +178).  ML core's WBCAL (3x3 tested over USB 2026-11-24; 2x2
+ * same mechanism, untested). */
+extern int m6ii_wbcal_apply(int slot, int k, uint32_t area, int rows, int shift);
+extern void m6ii_wbcal_restore(int slot);
+extern int m6ii_wbcal_state(int slot);
+#define LV32_WB_SLOT        1
+#define LV32_WB_ENTRY       1
+#define LV32_WB_AREA        0x07CF06F7  /* 2000 x 1784 */
+static int lv32_wb_shift = -1, lv32_wb_failed = 0;
+
+static void lv32_wb(int step)
+{
+    int shift = 0;
+    for (int i = 0; step == LV32_CENTRED && i < COUNT(lv32_words); i++)
+    {
+        if (lv32_words[i].addr == 0xE14DE224)   /* active area y */
+        {
+            shift = (int) lv32_words[i].full - (int) lv32_words[i].canon;
+        }
+    }
+    if (m6ii_wbcal_state(LV32_WB_SLOT) && (step < 2 || shift != lv32_wb_shift))
+    {
+        m6ii_wbcal_restore(LV32_WB_SLOT);
+        lv32_wb_shift = -1;
+    }
+    if (step < 2)
+    {
+        lv32_wb_failed = 0;
+        return;
+    }
+    if (m6ii_wbcal_state(LV32_WB_SLOT) || lv32_wb_failed)
+    {
+        return;
+    }
+    if (m6ii_wbcal_apply(LV32_WB_SLOT, LV32_WB_ENTRY, LV32_WB_AREA, lv32_ram[0].full, shift))
+    {
+        lv32_wb_shift = shift;
+        char msg[80];
+        snprintf(msg, sizeof(msg), "LiveView 3:2: white balance area %d rows, windows +%d", lv32_ram[0].full, shift);
+        tl(msg);
+    }
+    else if (MEM(0x0008D728 + 0x120))
+    {
+        /* loaded but not Canon's 4K entry: once */
+        lv32_wb_failed = 1;
+        tl("LiveView 3:2: white balance calibration not as expected, left alone");
+    }
+}
+
+static int lv32_ram_apply(int step)
 {
     /* all checked first: none or all written */
     for (int i = 0; i < COUNT(lv32_ram); i++)
@@ -1350,7 +1509,7 @@ static void lv32_ram_apply(int step)
         if (now != lv32_ram[i].canon && now != lv32_ram[i].full)
         {
             tl("LiveView 3:2: RAM tables not as expected, left alone");
-            return;
+            return 0;
         }
     }
     for (int i = 0; i < COUNT(lv32_ram); i++)
@@ -1358,6 +1517,8 @@ static void lv32_ram_apply(int step)
         MEM(lv32_ram[i].addr) = (step >= lv32_ram[i].step) ? lv32_ram[i].full : lv32_ram[i].canon;
     }
     lv32_ram_patched = step;
+    lv32_wb(step);
+    return 1;
 }
 
 static void lv32_apply(int step)
@@ -1366,15 +1527,21 @@ static void lv32_apply(int step)
     {
         return;
     }
-    if (lv32_ram_patched != step)
+    if (lv32_ram_patched != step && !lv32_ram_apply(step))
     {
-        lv32_ram_apply(step);
+        /* the geometry alone would mismatch the front end: nothing */
+        if (step && !lv32_test)
+        {
+            lvpic_failed = 1;
+        }
+        lv32_test = 0;
+        return;
     }
     if (lv32_patched)
     {
         for (int i = 0; i < COUNT(lv32_words); i++)
         {
-            if (lv32_words[i].step <= lv32_patched)
+            if (lv32_words[i].steps & (1 << lv32_patched))
             {
                 unpatch_memory(lv32_words[i].addr);
             }
@@ -1388,10 +1555,14 @@ static void lv32_apply(int step)
     }
     struct patch p[COUNT(lv32_words)];
     int n = 0;
-    for (int i = 0; i < COUNT(lv32_words) && lv32_words[i].step <= step; i++, n++)
+    for (int i = 0; i < COUNT(lv32_words); i++)
     {
+        if (!(lv32_words[i].steps & (1 << step)))
+        {
+            continue;
+        }
         /* 4 bytes: values inline (patch_mmu.c uses new_value for size 4) */
-        p[i] = (struct patch) {
+        p[n++] = (struct patch) {
             .addr = (uint8_t *) lv32_words[i].addr,
             .old_value = lv32_words[i].canon,
             .new_value = lv32_words[i].full,
@@ -1412,6 +1583,10 @@ static void lv32_apply(int step)
     if (err)
     {
         lv32_ram_apply(0);
+        if (!lv32_test)
+        {
+            lvpic_failed = 1;           /* the saved centred picture: don't retry every pass */
+        }
         lv32_test = 0;
         return;
     }
@@ -1424,11 +1599,504 @@ static void lv32_apply(int step)
  * - it stayed at 2000 rows while the start used the patched 2358. */
 static void lv32_step(void)
 {
-    int want = (ro_patched == RO_2X2_32 && ro_R == 2358) ? lv32_test : 0;
+    int want;
+    if (lv32_test)
+    {
+        want = (ro_patched == RO_2X2_32 && ro_R == 2358 && !lvc_test) ? lv32_test : 0;
+    }
+    else
+    {
+        int t = lvpic_target();
+        want = (t < 0) ? lv32_patched : (t ? LV32_CENTRED : 0);
+    }
+    /* the tall front end needs the 3:2 defect map (the DEGEEN stages walk
+     * it over the whole frame); defm_step runs after this */
+    if (want >= 2 && !defm_test)
+    {
+        defm_test = 1;
+        lv32_map_on = 1;
+        tl("LiveView 3:2: 3:2 defect map on (needed by the tall front end)");
+    }
     if (want != lv32_patched)
     {
         lv32_apply(want);
     }
+    else if (lv32_ram_patched >= 2 && !m6ii_wbcal_state(LV32_WB_SLOT))
+    {
+        lv32_wb(lv32_ram_patched);         /* calibration not loaded before */
+    }
+    if (want < 2 && lv32_map_on)
+    {
+        defm_test = 0;
+        lv32_map_on = 0;
+        tl("LiveView 3:2: 3:2 defect map off again");
+    }
+}
+
+/* in the task: with the 2x2 3:2 read-out; the window code runs only when
+ * Canon sets up the path (LiveView stop / start), so patching while
+ * LiveView runs is safe.  'LiveView 3:2' writes the same SapPath height:
+ * it must be OFF.  The 3:2 defect map goes on with the test. */
+static void lvc_step(void)
+{
+    int want = (ro_patched == RO_2X2_32 && ro_R == 2358) ? lvc_test : LVC_OFF;
+    if (want && (lv32_test || lv32_patched))
+    {
+        want = LVC_OFF;
+    }
+    if (want && !defm_test)
+    {
+        defm_test = 1;
+        lvc_map_on = 1;
+        tl("LiveView centre: 3:2 defect map on (needed by the tall front end)");
+    }
+    lvc_apply(want, ro_R);
+    if (!want && lvc_map_on)
+    {
+        defm_test = 0;
+        lvc_map_on = 0;
+        tl("LiveView centre: 3:2 defect map off again");
+    }
+    if (LV_STOPPED)
+    {
+        lvc_logged = 0;
+    }
+    else if (lvc_patched && !lvc_logged)
+    {
+        /* what Canon's patched drivers computed at this start (RAM) */
+        char msg[128];
+        snprintf(msg, sizeof(msg), "LiveView centre: unit 1 size %x start %x end %x, unit 2 %x %x %x",
+                 (int) MEM(LVC_WIN1 + 0x1C), (int) MEM(LVC_WIN1 + 0x2C), (int) MEM(LVC_WIN1 + 0x34),
+                 (int) MEM(LVC_WIN2 + 0x1C), (int) MEM(LVC_WIN2 + 0x2C), (int) MEM(LVC_WIN2 + 0x34));
+        tl(msg);
+        lvc_logged = 1;
+    }
+}
+
+static MENU_UPDATE_FUNC(lvc_update)
+{
+    if (lvc_patched)
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO, "%s patched, defect map %s; the next LiveView start (Canon menu) uses it.",
+                         lvc_name[lvc_patched], defm_saved ? "3:2" : "pending");
+    }
+    else if (lvc_test)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Not applied: needs 2x2 3:2, 'LiveView 3:2' and 'develop 3:2' OFF.");
+    }
+}
+
+/* Shading grid (test): HIVSHD's per-mode parameters (FUN_022eeccc, RAM
+ * code; 4K = Sap mode 1) give 4K a vertical correction grid of 20
+ * intervals from row 44 over 1992 rows - ending past the 2000-row frame,
+ * as every mode's grid does - and the tall front end froze with HIVSHD
+ * active.  Stretched: 44 + 2350 rows (ends past 2358; centre kept at row
+ * 1219 = 4K's 1040 + the 179 rows the 3:2 read-out starts higher);
+ * Shifted: 222 + 1992 (the 4K rows, 178 down as RawPro's 'Frame,
+ * centred' window; ends at 2214 inside the frame).  Both froze with
+ * Canon's 2000-row per-row table ('Shading tables' below).  Patched:
+ * movs r0, #44 (+0x30, start) and mov.w r0, #1992 (+0x34, size; movw for
+ * 2350, not a modified immediate).  2x2 3:2 only, next LiveView start.
+ * Not saved. */
+enum { HIV_CANON, HIV_STRETCH, HIV_SHIFT };
+static const char *hiv_name[] = { "Canon's", "stretched (44 + 2350 rows)", "shifted (222 + 1992 rows)" };
+static int hiv_test = HIV_CANON;        /* menu, not saved */
+static int hiv_applied = HIV_CANON;
+static const struct { uint32_t addr, canon, val[3]; } hiv_code[] = {
+    { 0x022EED30, 0x6320202C, { 0x6320202C, 0x6320202C, 0x632020DE } },   /* movs r0, #44 / #44 / #222 */
+    { 0x022EED34, 0x60F9F44F, { 0x60F9F44F, 0x102EF640, 0x60F9F44F } },   /* mov.w r0, #1992 / movw r0, #2350 */
+};
+
+static void hiv_step(void)
+{
+    int want;
+    if (hiv_test)
+    {
+        want = (ro_patched == RO_2X2_32 && ro_R == 2358) ? hiv_test : HIV_CANON;
+    }
+    else
+    {
+        /* the saved centred picture: the grid on the 4K rows */
+        int t = lvpic_target();
+        want = (t < 0) ? hiv_applied : ((t && lv32_patched >= 2) ? HIV_SHIFT : HIV_CANON);
+    }
+    if (want == hiv_applied)
+    {
+        return;
+    }
+    if (hiv_applied != HIV_CANON)
+    {
+        for (int i = 0; i < COUNT(hiv_code); i++)
+        {
+            if (hiv_code[i].val[hiv_applied] != hiv_code[i].canon)
+            {
+                unpatch_memory(hiv_code[i].addr);
+            }
+        }
+        hiv_applied = HIV_CANON;
+    }
+    int err = 0;
+    if (want != HIV_CANON)
+    {
+        struct patch p[COUNT(hiv_code)];
+        int n = 0;
+        for (int i = 0; i < COUNT(hiv_code); i++)
+        {
+            if (hiv_code[i].val[want] == hiv_code[i].canon)
+            {
+                continue;
+            }
+            p[n++] = (struct patch) {
+                .addr = (uint8_t *) hiv_code[i].addr,
+                .old_value = hiv_code[i].canon,
+                .new_value = hiv_code[i].val[want],
+                .size = 4,
+                .description = "d8_modes: HIVSHD 4K vertical grid",
+                .is_instruction = 1,
+            };
+        }
+        err = apply_patches(p, n);
+        if (err)
+        {
+            hiv_test = HIV_CANON;
+        }
+        else
+        {
+            hiv_applied = want;
+        }
+    }
+    char msg[112];
+    snprintf(msg, sizeof(msg), "shading grid: %s%s %x (next LiveView start)", hiv_name[err ? want : hiv_applied],
+             err ? " FAILED" : "", err);
+    tl(msg);
+}
+
+/* Shading tables (test): HIVSHD's height-dependent input is Canon's
+ * per-row offset calibration ("VOffset", LiveViewDrive::LvGainDependant.c,
+ * LVGAIN_DEP_GetVOffsetPrm at RAM 0x02286EFA): per drive mode and gain step
+ * a table of 4 bytes per read-out row - 2000 rows for 4K (drive modes 3 /
+ * 4 / 17: pointers at *0x109F0 + 0x2F4 + 4 * step, steps 0-5) - loaded each
+ * frame by table unit 2 with HIVSHD's per-mode +0x10 * 2 bytes (4000 * 2).
+ * A 2358-row frame runs past its end; the tall front end froze with
+ * HIVSHD active.  This hands HIVSHD padded copies: Canon's 2000 rows at the
+ * 4K rows of the 3:2 frame (178 down, as RawPro's 'Frame, centred'
+ * window), the first / last row pair repeated above / below (no
+ * calibration exists for those rows; RawPro crops them when centred), and
+ * +0x10 = 2 * R (FUN_022eeccc case 1: mov.w r1, #4000 -> movw r1, #4716).
+ * Use with 'Shading grid' Shifted (HIVSHD's vertical gain grid on the same
+ * rows) and the bypass off; only with 'LiveView 3:2' at Frame or above.
+ * Read on the camera (2026-11-23): tables at 0x446Bxxxx (uncached), steps
+ * 2-5 share one; an 8-byte header before each (ID 0x010502bx, size
+ * 0x1F48 = 8 + 8000); per row two 2.14 gains: all 1.0 at step 0, rows
+ * 36-1999 within ~2% of 1.0 at the higher steps (row banding).  The
+ * copies get Canon's header with the size updated, are written through
+ * the cache, cleaned and handed over at Canon's own alias.  Not saved. */
+#define SHT_DIR_PTR         0x000109F0
+#define SHT_VOFF_4K         0x2F4       /* drive modes 3 / 4 / 17 */
+#define SHT_STEPS           6
+#define SHT_ROWS            2000        /* Canon's 4K table */
+#define SHT_PAD_TOP         178
+static int sht_test = 0;                /* menu, not saved */
+static int sht_applied = 0;
+static uint32_t sht_dir = 0;
+static uint32_t sht_canon[SHT_STEPS];
+static uint32_t *sht_buf[SHT_STEPS];    /* cached pointers, kept for reuse */
+static int sht_buf_rows = 0;
+#define SHT_CODE            0x022EED20  /* mov.w r1, #0xFA0 (+0x10 = 4000) */
+#define SHT_CODE_CANON      0x617AF44F
+#define SHT_CODE_4716       0x216CF241  /* movw r1, #4716 */
+
+/* 3x3 centre: ML's 3x3 3:2 (full 3:2: slot 16's sensor lists in 1080p's
+ * slot 15, 1592-row frames) with Canon's LiveView showing the middle, as
+ * 'LiveView picture' does in 2x2.  The set-up itself (input stage,
+ * development records, 1080p geometry at y 163, drive mode 0's defect map
+ * and calibration for HIVSHD, or HIVSHD bypassed) is in ML core
+ * (platform/M6II.111/full32_core.c, m6ii_c33_*), which also applies it at
+ * boot before the first LiveView when ML/SETTINGS/d8_32c.on exists (kept
+ * below).  Here: the test entry and the saved option, in or out only while
+ * LiveView runs, in only after 3 s of continuous LiveView (applied 58 ms
+ * after the first frame at power-on it froze some starts). */
+enum { C33_OFF, C33_BYPASS, C33_FULL };
+static int c33_test = C33_OFF;          /* menu, not saved */
+static int c33_failed = 0;
+extern int m6ii_c33_state(void);
+extern const char *m6ii_c33_status(void);
+extern int m6ii_c33_apply(int mode);
+extern void m6ii_c33_restore(void);
+extern int m6ii_c33_poll(void);
+
+static void c33_apply(int mode)
+{
+    char msg[112];
+    if (m6ii_c33_apply(mode))
+    {
+        snprintf(msg, sizeof(msg), "3x3 centre: %s (next LiveView start)", m6ii_c33_status());
+    }
+    else
+    {
+        snprintf(msg, sizeof(msg), "3x3 centre: not applied: %s", m6ii_c33_status());
+        c33_failed = 1;
+        c33_test = C33_OFF;
+    }
+    tl(msg);
+}
+
+/* ML core's boot patch centres the first LiveView if this file exists */
+static void c33_marker(int on)
+{
+    static int last = -1;
+    if (on == last)
+    {
+        return;
+    }
+    last = on;
+    if (on)
+    {
+        FILE *f = FIO_CreateFile("ML/SETTINGS/d8_32c.on");
+        if (f)
+        {
+            FIO_CloseFile(f);
+        }
+    }
+    else
+    {
+        FIO_RemoveFile("ML/SETTINGS/d8_32c.on");
+    }
+}
+
+static int c33_run_since = 0;            /* LiveView running continuously since (ms) */
+
+static void c33_step(void)
+{
+    if (LV_STOPPED)
+    {
+        c33_run_since = 0;
+        return;                         /* never mid-restart */
+    }
+    int now = get_ms_clock();
+    if (!c33_run_since)
+    {
+        c33_run_since = now;
+    }
+    /* the test, else the saved 'LiveView picture' (Centred: Canon's drive
+     * mode 0 shading - both variants tested 2026-11-24) */
+    int mode = c33_test ? c33_test : (lvpic ? C33_FULL : C33_OFF);
+    int want = (mode && !c33_failed && d8_readout_code() == 1 && patched) ? mode : C33_OFF;
+    int applied = m6ii_c33_state();
+    if (want == applied)
+    {
+        /* the white balance area, if Canon's calibration wasn't loaded
+         * yet when the rest went in (ML core, WBCAL) */
+        if (applied && m6ii_c33_poll())
+        {
+            tl("3x3 centre: white balance area in");
+        }
+        return;
+    }
+    /* in only once LiveView has run steadily for 3 s: applied 58 ms after
+     * the first frame at power-on it froze some starts (Canon still
+     * settling LiveView - a start then sees half of it).  Out at once. */
+    if (want && now - c33_run_since < 3000)
+    {
+        return;
+    }
+    if (applied)
+    {
+        m6ii_c33_restore();
+        tl("3x3 centre: Canon's back");
+    }
+    if (want)
+    {
+        c33_apply(want);
+    }
+}
+
+static MENU_UPDATE_FUNC(lvpic_update)
+{
+    if (!lvpic)
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO, "2x2 3:2: LiveView shows the top 2000 rows of the 2358-row frame (Canon's).");
+    }
+    else if (lvpic_failed)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Couldn't apply this session (console / log has why); Canon's top view.");
+    }
+    else if (d8_readout_code() == 1)
+    {
+        if (m6ii_c33_state())
+        {
+            MENU_SET_WARNING(MENU_WARN_INFO, "3x3 3:2 centred: rows 163-1468 of the 1592-row frame.");
+        }
+        else if (c33_failed)
+        {
+            MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "3x3: couldn't apply this session (console / log has why).");
+        }
+        else
+        {
+            MENU_SET_WARNING(MENU_WARN_INFO, "Goes in while LiveView runs; the next LiveView start uses it.");
+        }
+    }
+    else if (d8_readout_code() != RO_2X2_32)
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO, "Applies with Readout 3:2 in 2x2 or 3x3.");
+    }
+    else if (lv32_test || lvc_test)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "A 'LiveView 3:2' / 'LiveView centre' test is overriding it.");
+    }
+    else if (lv32_patched == LV32_CENTRED && sht_applied && hiv_applied == HIV_SHIFT)
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO, "Centred: rows 219-2176 of the 2358-row frame (Canon's 4K framing).");
+    }
+    else
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO, "Goes in while LiveView runs; the next LiveView start uses it.");
+    }
+}
+
+static void sht_restore(void)
+{
+    if (!sht_applied)
+    {
+        return;
+    }
+    unpatch_memory(SHT_CODE);
+    for (int i = 0; i < SHT_STEPS; i++)
+    {
+        if (sht_canon[i])
+        {
+            MEM(sht_dir + SHT_VOFF_4K + 4 * i) = sht_canon[i];
+        }
+    }
+    sht_applied = 0;
+    tl("shading tables: Canon's back");
+}
+
+/* the tables couldn't go in: a test just stops; the saved centred picture
+ * can't run tall without them, so all of it comes out again at once (the
+ * next LiveView stop may follow in the same pass) */
+static void sht_fail(const char *why)
+{
+    tl(why);
+    if (sht_test)
+    {
+        sht_test = 0;
+        return;
+    }
+    lvpic_failed = 1;
+    lv32_apply(0);
+    hiv_step();
+}
+
+static void sht_step(void)
+{
+    /* the 2x2 3:2 read-out's height: with the saved centred picture this
+     * goes in before the readout itself is applied (ro_R still the old) */
+    int rows = 2358;
+    int want;
+    if (sht_test)
+    {
+        want = (ro_patched == RO_2X2_32 && ro_R == 2358 && lv32_patched >= 2) ? 1 : 0;
+    }
+    else
+    {
+        int t = lvpic_target();
+        want = (t < 0) ? sht_applied : ((t && lv32_patched >= 2) ? 1 : 0);
+    }
+    if (want == sht_applied)
+    {
+        return;
+    }
+    if (!want)
+    {
+        sht_restore();
+        return;
+    }
+    uint32_t dir = MEM(SHT_DIR_PTR);
+    int pad_bot = rows - SHT_ROWS - SHT_PAD_TOP;
+    if (!dir || pad_bot < 0 || rows * 2 != 4716)
+    {
+        sht_fail("shading tables: no calibration directory / wrong height, left alone");
+        return;
+    }
+    if (sht_buf_rows && sht_buf_rows != rows)
+    {
+        sht_fail("shading tables: height changed, not rebuilt");
+        return;
+    }
+    int n_tab = 0;
+    for (int i = 0; i < SHT_STEPS; i++)
+    {
+        uint32_t src = MEM(dir + SHT_VOFF_4K + 4 * i);
+        sht_canon[i] = src;
+        if (!src)
+        {
+            continue;
+        }
+        if (!sht_buf[i])
+        {
+            /* data 64-byte aligned for the table unit's DMA, Canon's
+             * 8-byte header in front of it; never freed */
+            void *raw = malloc(rows * 4 + 8 + 64);
+            if (!raw)
+            {
+                sht_fail("shading tables: no memory");
+                return;
+            }
+            sht_buf[i] = (uint32_t *) (((uintptr_t) raw + 8 + 63) & ~63);
+        }
+        uint32_t *d = sht_buf[i];
+        const uint32_t *t = (const uint32_t *) src;
+        d[-2] = t[-2];                  /* table ID */
+        d[-1] = 8 + rows * 4;           /* size, as Canon's 8 + 8000 */
+        int n = 0;
+        for (int r = 0; r < SHT_PAD_TOP; r++)
+        {
+            d[n++] = t[r & 1];
+        }
+        for (int r = 0; r < SHT_ROWS; r++)
+        {
+            d[n++] = t[r];
+        }
+        for (int r = 0; r < pad_bot; r++)
+        {
+            d[n++] = t[SHT_ROWS - 2 + (r & 1)];
+        }
+        dcache_clean((uint32_t) (d - 2), 8 + rows * 4);
+        n_tab++;
+    }
+    sht_buf_rows = rows;
+    struct patch p = {
+        .addr = (uint8_t *) SHT_CODE,
+        .old_value = SHT_CODE_CANON,
+        .new_value = SHT_CODE_4716,
+        .size = 4,
+        .description = "d8_modes: HIVSHD per-row table length",
+        .is_instruction = 1,
+    };
+    int err = apply_patches(&p, 1);
+    if (err)
+    {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "shading tables: patch FAILED %x", err);
+        sht_fail(msg);
+        return;
+    }
+    sht_dir = dir;
+    for (int i = 0; i < SHT_STEPS; i++)
+    {
+        if (sht_canon[i])
+        {
+            uint32_t ours = (uint32_t) sht_buf[i];
+            MEM(dir + SHT_VOFF_4K + 4 * i) = (sht_canon[i] & 0x40000000) ? (uint32_t) UNCACHEABLE(ours) : ours;
+        }
+    }
+    sht_applied = want;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "shading tables: %d padded to %d rows (dir %x, step 0 %x -> %x, rows 0/1 %x %x) (next LiveView start)",
+             n_tab, rows, dir, sht_canon[0], MEM(dir + SHT_VOFF_4K), sht_canon[0] ? MEM(sht_canon[0]) : 0,
+             sht_canon[0] ? MEM(sht_canon[0] + 4) : 0);
+    tl(msg);
 }
 
 /* a read-out patched (or asked for) but not running: HEAD takes the new
@@ -1621,19 +2289,29 @@ static void d8_task(void)
             snprintf(align_seen, sizeof(align_seen), "not checked: slot %d head %x realign %d",
                      MEM(SEQ_MODE), MEM(HEAD_SIZE_REG), realign_rows);
         }
+        /* LiveView picture and the tests: before the movie size request
+         * below, which restarts LiveView - Canon sets the front end up at
+         * that stop, so all of it has to be in place first */
+        if (!test31)
+        {
+            lv32_step();
+            lvc_step();
+            hiv_step();
+            sht_step();
+            c33_step();
+            defm_step();
+        }
         /* Canon's movie size / rate now, after the readout step */
         vid_request();
         if (!test31)
         {
             int w = d8_readout_code();
             ro_check_applied(w >= RO_3X3_239 ? w : 0);
-            lv32_step();
-            lvc_step();
-            defm_step();
         }
         ps_take_update();
         ps_cropmarks();
         full32_marker(full32_enabled);
+        c33_marker(full32_enabled && lvpic);
         /* faster while LiveView is stopped: a quick Canon menu open /
          * close (300 ms without frames, then the next pass) was missed */
         msleep(LV_STOPPED ? 100 : 500);
@@ -1906,6 +2584,14 @@ static void vid_follow_canon(void)
     ps_take_update();
 }
 
+/* Canon's GUI request mode (consts.h CURRENT_GUI_MODE, "via
+ * SetGUIRequestMode"): 0x2003 START_MENU_MODE, 0x2010 the movie size
+ * screen; 0xE08F seen in LiveView (2026-11-23) */
+#define D8_GUI_MODE         (*(volatile int *) 0x8484)
+#define D8_GUI_CANON_MENU(m) ((m) == 0x2003 || (m) == 0x2010)
+static int vid_wins = 0;                /* ML's mode written back over Canon's */
+static int vid_wins_ms = 0;             /* first of those, in this burst */
+
 PROP_HANDLER(PROP_VIDEO_MODE)
 {
     if (len != sizeof(canon_movie_param))
@@ -1916,14 +2602,39 @@ PROP_HANDLER(PROP_VIDEO_MODE)
     canon_movie_param_ok = 1;
     int size = canon_movie_param[1];
     int differs = (vid_mode == VID_2X2 && size == CANON_SIZE_FHD) || (vid_mode != VID_2X2 && size == CANON_SIZE_4K);
-    if (differs && get_ms_clock() - d8_init_ms < 10000)
+    int gui = D8_GUI_MODE;
+    /* Canon resets 4K to 1080p by itself at some starts - not always in
+     * the first 10 s (the old rule), and then ML followed it to 3x3.  Now
+     * only a change made in Canon's menu is followed; any other one is
+     * overwritten with ML's saved mode - at most 3 times in 30 s, so a
+     * setting Canon won't keep can't make the two fight. */
+    if (differs && !D8_GUI_CANON_MENU(gui))
     {
-        /* Canon's own reset to 1080p, after d8_modes loaded (one start
-         * out of several): ML's saved mode wins, as in vid_read_canon */
-        vid_boot_apply = 1;
-        return;
+        int now = get_ms_clock();
+        if (now - vid_wins_ms > 30000)
+        {
+            vid_wins = 0;
+            vid_wins_ms = now;
+        }
+        if (vid_wins < 3)
+        {
+            vid_wins++;
+            vid_boot_apply = 1;
+            char msg[112];
+            snprintf(msg, sizeof(msg), "Sensor mode: Canon's movie size %d (GUI mode %x, %d ms after start): ML's mode wins (%d)",
+                     size, gui, now - d8_init_ms, vid_wins);
+            tl(msg);
+            return;
+        }
     }
-    vid_boot_apply = 0;     /* a change after start: Canon's menu wins */
+    if (differs)
+    {
+        char msg[112];
+        snprintf(msg, sizeof(msg), "Sensor mode: Canon's movie size %d (GUI mode %x): following Canon's %s",
+                 size, gui, D8_GUI_CANON_MENU(gui) ? "menu" : "repeated reset");
+        tl(msg);
+    }
+    vid_boot_apply = 0;
     vid_follow_canon();
 }
 
@@ -2371,7 +3082,26 @@ static struct menu_entry d8_menu[] =
                 .help2      = "RAW video's resolution, aspect ratio, depth and compression: each mode keeps its own.",
             },
             {
+                .name       = "LiveView picture",
+                .priv       = &lvpic,
+                .max        = 1,
+                .choices    = CHOICES("Top (Canon)", "Centred"),
+                .update     = lvpic_update,
+                .help       = "3:2 readouts: Canon's LiveView shows the frame's top; Centred shows the middle (2x2, 3x3).",
+                .help2      = "Centred = Canon's 4K framing of the 3:2 frame, its processing kept. Recording unaffected.",
+            },
+            {
+                .name    = "3x3 centre (test)",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
+                .priv    = &c33_test,
+                .max     = 2,
+                .choices = CHOICES("OFF", "HIVSHD bypassed", "Mode-7 shading"),
+                .help    = "TEST, 3x3 3:2: Canon's LiveView shows the middle of the 1592-row frame, not the top.",
+                .help2   = "Goes in while LiveView runs; next LiveView start (Canon menu) uses it. Not saved.",
+            },
+            {
                 .name    = "4K defect map (test)",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
                 .priv    = &defm_test,
                 .max     = 1,
                 .choices = CHOICES("Canon's", "3:2"),
@@ -2381,21 +3111,62 @@ static struct menu_entry d8_menu[] =
             },
             {
                 .name    = "LiveView centre (test)",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
                 .priv    = &lvc_test,
+                .max     = 3,
+                .choices = CHOICES("OFF", "A0: control", "A: top", "B: centre"),
+                .update  = lvc_update,
+                .help    = "TEST, 2x2 3:2: Canon's front end at the 3:2 height, both output windows 2000 rows.",
+                .help2   = "A0 patch only (front end 2000), A rows 0-1999, B 178-2177. Sets the 3:2 map. Not saved.",
+            },
+            {
+                .name    = "B start row (test)",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
+                .priv    = &lvc_y_idx,
+                .max     = 6,
+                .choices = CHOICES("178", "128", "64", "32", "16", "8", "2"),
+                .help    = "TEST: the window start row for 'LiveView centre' B (178 = centred).",
+                .help2   = "Not saved. Applies at the next LiveView start (Canon menu).",
+            },
+            {
+                .name    = "B windows (test)",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
+                .priv    = &lvc_units,
+                .max     = 2,
+                .choices = CHOICES("Both", "Unit 1 only", "Unit 2 only"),
+                .help    = "TEST: which of Canon's two front-end output windows B moves (1: main, 2: defect fix).",
+                .help2   = "Not saved. Applies at the next LiveView start (Canon menu).",
+            },
+            {
+                .name    = "Shading grid (test)",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
+                .priv    = &hiv_test,
+                .max     = 2,
+                .choices = CHOICES("Canon's", "Stretched", "Shifted"),
+                .help    = "TEST, 2x2 3:2: HIVSHD's vertical shading grid for the tall frame (4K: rows 44-2036).",
+                .help2   = "Stretched 44-2394 (past the frame end), Shifted 222-2214 (4K's rows). Not saved.",
+            },
+            {
+                .name    = "Shading tables (test)",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
+                .priv    = &sht_test,
                 .max     = 1,
-                .help    = "TEST, 2x2 3:2: LiveView development window rows 178-2178 (centred band).",
-                .help2   = "Not saved. Applies at the next LiveView start (Canon menu). May freeze LiveView.",
+                .choices = CHOICES("Canon's", "Padded"),
+                .help    = "TEST, 'LiveView 3:2' Frame+: HIVSHD's per-row offset table padded from 2000 to 2358 rows.",
+                .help2   = "Use with 'Shading grid' Shifted. Not saved; may freeze.",
             },
             {
                 .name    = "LiveView 3:2 (test)",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
                 .priv    = &lv32_test,
-                .max     = 5,
-                .choices = CHOICES("OFF", "Remap only", "Frame", "+ active", "+ buffers", "All"),
-                .help    = "TEST, 2x2 3:2: 4K LiveView heights raised in steps (remap, frame, active, buffers, output).",
+                .max     = 6,
+                .choices = CHOICES("OFF", "Remap only", "Frame", "+ active", "+ buffers", "All", "Frame, centred"),
+                .help    = "TEST, 2x2 3:2: 4K LiveView heights raised in steps; 'Frame, centred' = frame + RawPro y 219.",
                 .help2   = "Not saved. Applies at the next LiveView start (Canon menu); may freeze LiveView.",
             },
             {
                 .name    = "3x1 test",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
                 .priv    = &test31,
                 .max     = 2,
                 .choices = CHOICES("OFF", "2.39:1", "16:9"),
@@ -2405,6 +3176,7 @@ static struct menu_entry d8_menu[] =
             },
             {
                 .name    = "3x1 donor",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
                 .priv    = &t31_donor,
                 .max     = 2,
                 .choices = CHOICES("magnify", "magnify, 002 binned", "RAW burst"),
@@ -2413,6 +3185,7 @@ static struct menu_entry d8_menu[] =
             },
             {
                 .name    = "3x1 lane order",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
                 .priv    = &t31_lane,
                 .max     = 1,
                 .choices = CHOICES("1080p", "magnify"),
@@ -2421,6 +3194,7 @@ static struct menu_entry d8_menu[] =
             },
             {
                 .name    = "3x1 SetP",
+                .shidden = 1,                   /* test: hidden (2026-11-24) */
                 .priv    = &t31_setp,
                 .max     = 3,
                 .choices = CHOICES("ROD - 204", "ROD - 104", "ROD - 4", "ROD + 96"),
@@ -2458,6 +3232,19 @@ static unsigned int d8_init(void)
      * (no marker, or Canon at another rate) d8_task patches once Canon's
      * movie settings are known */
     full32_enabled = vid_mode == VID_3X3 && ro_3x3 == RO_32 && m6ii_full32_patched();
+    /* the boot centring (core) stays only with full 3:2 and Centred */
+    if (m6ii_c33_state())
+    {
+        if (full32_enabled && lvpic)
+        {
+            tl("3x3 centre: centred by ML core at boot");
+        }
+        else
+        {
+            m6ii_c33_restore();
+            tl("3x3 centre: boot centring undone (settings)");
+        }
+    }
     if (full32_enabled)
     {
         m6ii_full32_claim();
