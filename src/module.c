@@ -1268,6 +1268,13 @@ int FAST module_exec_cbr(unsigned int type)
 #endif
 int module_translate_key(int key, int dest)
 {
+    #ifdef BGMT_IS_CUSTOM_REC
+    /* a button the user set to movie recording in Canon's menu; here, not
+     * in handle_module_keys, so raw keypress handlers (mlv_lite) get it */
+    if (dest == MODULE_KEY_PORTABLE && BGMT_IS_CUSTOM_REC(key))
+        return MODULE_KEY_REC;
+    #endif
+
     MODULE_TRANSLATE_KEY(BGMT_WHEEL_UP             , MODULE_KEY_WHEEL_UP             , dest);
     MODULE_TRANSLATE_KEY(BGMT_WHEEL_DOWN           , MODULE_KEY_WHEEL_DOWN           , dest);
     MODULE_TRANSLATE_KEY(BGMT_WHEEL_LEFT           , MODULE_KEY_WHEEL_LEFT           , dest);
@@ -1277,9 +1284,8 @@ int module_translate_key(int key, int dest)
     MODULE_TRANSLATE_KEY(BGMT_MENU                 , MODULE_KEY_MENU                 , dest);
     MODULE_TRANSLATE_KEY(BGMT_INFO                 , MODULE_KEY_INFO                 , dest);
     MODULE_TRANSLATE_KEY(BGMT_PLAY                 , MODULE_KEY_PLAY                 , dest);
-    /* before BGMT_TRASH, first match wins: where M-Fn stands in for Trash
-     * in ML's own menu code (M6II), modules still get M-Fn as itself and
-     * the real Erase button as TRASH */
+    /* before BGMT_TRASH, first match wins: where BGMT_TRASH is another
+     * button's code, modules still get that button as itself */
     MODULE_TRANSLATE_KEY(BGMT_PRESS_MFN            , MODULE_KEY_PRESS_MFN            , dest);
     MODULE_TRANSLATE_KEY(BGMT_PRESS_ERASE          , MODULE_KEY_TRASH                , dest);
     MODULE_TRANSLATE_KEY(BGMT_TRASH                , MODULE_KEY_TRASH                , dest);

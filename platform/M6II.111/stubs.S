@@ -192,6 +192,13 @@ THUMB_FN(0xe01dcb18, gui_main_task)
 THUMB_FN(0xe03db75a, gui_massive_event_loop)
 THUMB_FN(0xe01dcc4a, gui_enqueue_message)
 DATA_PTR(0x5488, gui_main_struct)
+/* Custom Controls: the function assigned to a button, by Canon's button
+ * index (M-Fn = 5), from the movie or still table for the current mode
+ * (GUI_GetStillButtonSwapData = FUN_e04efa0e).  Called by FUN_e07eae1a,
+ * which gives DlgLiveView's "PRESS_BUTTON(0x%X,%d) Func(%d)"; read over
+ * PTP 2026-12-04: up 0x49 (= the logged Func(73)), M-Fn 0x17 when set to
+ * movie recording; 0x17 runs FUN_e0844000 ("cstmInvokeMovie"). */
+THUMB_FN(0xe07eafcc, GUI_GetButtonSwapData)
 
 /** Dialog API **/
 THUMB_FN(0xe0562b32, dialog_redraw)

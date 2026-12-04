@@ -55,16 +55,17 @@
 #define BGMT_REC2                    0x2E
 #define BGMT_UNPRESS_AF_POINT        0x4A // guess
 
-/* Long press of Erase opens the ML menu and M-Fn goes back to Canon.
- * Enable once Debug > Show GUI events confirms 0x14 / 0x15; until then
- * M-Fn opens the ML menu, so a wrong code can't lock you out of ML. */
-//#define CONFIG_LONG_PRESS_ERASE_MENU
+/* Erase is the DOWN button.  In shooting mode Canon's GUI gets only
+ * GUICMD_PRESS_BUTTON_SOMETHING (0xA4) for it, no release, so the long
+ * press is done one level down, in physw.c: hold DOWN (500 ms) on the idle
+ * shooting screen to open the ML menu.  BGMT_TRASH is an ML-only code that
+ * physw.c fakes; it never reaches Canon, so M-Fn stays Canon's. */
+#define BGMT_TRASH                   -0xF8
 
-#ifdef CONFIG_LONG_PRESS_ERASE_MENU
-#define BGMT_TRASH                   BGMT_PRESS_ERASE
-#else
-#define BGMT_TRASH                   BGMT_PRESS_MFN
-#endif
+/* A button set to movie recording in Canon's Custom Controls goes to
+ * modules as MODULE_KEY_REC (module.c), so raw recording gets it. */
+int m6ii_button_is_movie_rec(int bgmt);
+#define BGMT_IS_CUSTOM_REC(code)     m6ii_button_is_movie_rec(code)
 
 #define BGMT_PRESS_RIGHT             0x3B
 #define BGMT_UNPRESS_RIGHT           0x3C
