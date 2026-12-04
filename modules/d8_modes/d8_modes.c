@@ -103,9 +103,19 @@ extern void m6ii_full32_restore(void);
 extern int m6ii_full32_patched(void);
 extern void m6ii_full32_claim(void);
 
+/* the core's boot patch, not claimed: the core restores it (and its
+ * centring) at the next LiveView stop - left alone until then */
+static int boot_unclaimed = 0;
+
 static void patch_tables(void)
 {
     patched = m6ii_full32_patch(status, sizeof(status));
+    if (patched)
+    {
+        /* ours from now on (the core must not restore it) */
+        m6ii_full32_claim();
+        boot_unclaimed = 0;
+    }
 }
 
 static void restore_all(void)
@@ -1401,6 +1411,99 @@ static int lv32_map_on = 0;             /* steps 2+ turned the 3:2 defect map on
  * never while it's stopped, mid-restart.  At start it goes in with the
  * readout, before d8_modes' 1080p -> 4K request restarts LiveView.  The
  * test entries override it. */
+/* LiveView: analog ISO only.  Canon's LiveView gain stages after HEAD
+ * (CHGAIN whole stops incl. 12800+ digital x2/x4, DEGEEN32 / DEGEEN28_1
+ * the fine 1/96 EV part) all read Canon's total gain (1/768 EV) through
+ * one RAM thunk to FUN_e0601658 (-> Sv in 1/96 EV, ISO 100 = 0x1E0).
+ * Swapping its literal for lvg_sv gives those stages the analog stop
+ * Canon set on the sensor (its own rule, FUN_02285c04; capped at 6400),
+ * so LiveView is developed with the gain the HEAD raw has.  Other callers
+ * of the thunk (likely AE: FUN_022b8bcc, FUN_022b03c0; Mem1's
+ * FUN_02285c04) still get Canon's value: told apart by the return
+ * address.  Recording (HEAD) is unaffected; Canon's own H.264 isn't.
+ * rea-work notes/bit-depth.md, "LiveView digital gain". */
+#define LVG_THUNK_LIT       0x022AD2F0  /* thunk 0x022AD2EC: ldr pc, [this] */
+#define LVG_CANON           0xE0601659  /* FUN_e0601658, Thumb */
+static CONFIG_INT("d8.lv.analog", lvg_on, 0);
+static int lvg_hooked = 0;
+static int lvg_failed = 0;
+static volatile int lvg_sv_in = 0;      /* last LiveView-stage call: Canon's Sv */
+static volatile int lvg_sv_out = 0;     /* and what they got */
+static volatile int lvg_calls = 0;
+
+static int lvg_sv(int x)
+{
+    /* FUN_e0601658: round to nearest, halves away from 0 */
+    int sv = (x < 0 ? x - 4 : x + 4) / 8;
+    uint32_t lr = (uint32_t) __builtin_return_address(0);
+    int lv_stage = (lr >= 0x022867E4 && lr < 0x02287370) ||   /* LvGainDependant */
+                   (lr >= 0x022EE71C && lr < 0x022EF9F8);     /* SAP drivers */
+    if (!lv_stage)
+    {
+        return sv;
+    }
+    int out = sv;
+    int d = sv - 0x1E0;
+    if (d > 0)
+    {
+        int stop = d / 0x60, rem = d % 0x60;
+        if (rem >= (sv < 0x480 ? 0x3C : 0x20))
+        {
+            stop++;
+        }
+        out = 0x1E0 + MIN(stop, 6) * 0x60;
+    }
+    lvg_sv_in = sv;
+    lvg_sv_out = out;
+    lvg_calls++;
+    return out;
+}
+
+static void lvg_step(void)
+{
+    int want = lvg_on && !lvg_failed;
+    if (want == lvg_hooked)
+    {
+        return;
+    }
+    uint32_t now = lvg_hooked ? (uint32_t) &lvg_sv : LVG_CANON;
+    if (MEM(LVG_THUNK_LIT) != now)
+    {
+        tl("LiveView analog ISO: unexpected thunk, not changed");
+        lvg_failed = 1;
+        return;
+    }
+    /* a data word (the thunk loads it): either value is valid at any
+     * moment, so no need to wait for LiveView to stop */
+    MEM(LVG_THUNK_LIT) = want ? (uint32_t) &lvg_sv : LVG_CANON;
+    dcache_clean(LVG_THUNK_LIT & ~31, 32);
+    lvg_hooked = want;
+    tl(want ? "LiveView analog ISO: on" : "LiveView analog ISO: Canon's gain back");
+}
+
+static int lvg_iso(int sv)
+{
+    /* ISO 100 at 0x1E0, x2 per 0x60 */
+    int d = sv - 0x1E0;
+    return d < 0 ? 100 : (int) (100.0f * powf(2, d / 96.0f) + 0.5f);
+}
+
+static MENU_UPDATE_FUNC(lvg_update)
+{
+    if (lvg_failed)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Canon's code wasn't as expected: not applied (see the timeline).");
+    }
+    else if (lvg_on && lvg_calls)
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO, "Canon's gain ISO %d -> LiveView ISO %d (analog).", lvg_iso(lvg_sv_in), lvg_iso(lvg_sv_out));
+    }
+    else if (lvg_on)
+    {
+        MENU_SET_WARNING(MENU_WARN_INFO, "Not called yet (LiveView not running?).");
+    }
+}
+
 static CONFIG_INT("d8.lvpic", lvpic, 1);
 static int lvpic_failed = 0;            /* 'Frame, centred' didn't apply: not retried this session */
 
@@ -1868,6 +1971,15 @@ static int c33_run_since = 0;            /* LiveView running continuously since 
 
 static void c33_step(void)
 {
+    if (boot_unclaimed)
+    {
+        /* the core takes the centring out with its patch, at the stop */
+        if (!m6ii_full32_patched() && !m6ii_c33_state())
+        {
+            boot_unclaimed = 0;
+        }
+        return;
+    }
     if (LV_STOPPED)
     {
         c33_run_since = 0;
@@ -2301,6 +2413,7 @@ static void d8_task(void)
             c33_step();
             defm_step();
         }
+        lvg_step();
         /* Canon's movie size / rate now, after the readout step */
         vid_request();
         if (!test31)
@@ -2404,21 +2517,30 @@ static CONFIG_INT("d8.ps.24p", ps_24p, 1);
  * the set of raw_set's mode, raw_store[] the others' */
 static const char * const raw_keys[] = { "raw.res_x", "raw.res_x_fine", "raw.aspect.ratio", "raw.output_format", "raw.crx", "raw.lossy.source" };
 static CONFIG_INT("d8.set", raw_set, VID_3X3);
-static CONFIG_INT("d8.st0.0", st0_0, 4);
-static CONFIG_INT("d8.st0.1", st0_1, 0);
+/* default widths: each mode's whole width, as mlv_lite's preset index
+ * + fine-tune - 3x3 2336 (2240 + 96), 2x2 3496 (3520 - 24), 1:1 5232
+ * (5796 - 564) */
+#define RAW_3X3_RES         5
+#define RAW_3X3_FINE        96
+#define RAW_2X2_RES         9
+#define RAW_2X2_FINE        (-24)
+#define RAW_1TO1_RES        11
+#define RAW_1TO1_FINE       (-564)
+static CONFIG_INT("d8.st0.0", st0_0, RAW_3X3_RES);
+static CONFIG_INT("d8.st0.1", st0_1, RAW_3X3_FINE);
 static CONFIG_INT("d8.st0.2", st0_2, 10);
 static CONFIG_INT("d8.st0.3", st0_3, 0);
 static CONFIG_INT("d8.st0.4", st0_4, 0);
 static CONFIG_INT("d8.st0.5", st0_5, 0);
-static CONFIG_INT("d8.st1.0", st1_0, 4);
-static CONFIG_INT("d8.st1.1", st1_1, 0);
+static CONFIG_INT("d8.st1.0", st1_0, RAW_2X2_RES);
+static CONFIG_INT("d8.st1.1", st1_1, RAW_2X2_FINE);
 static CONFIG_INT("d8.st1.2", st1_2, 10);
 static CONFIG_INT("d8.st1.3", st1_3, 0);
 static CONFIG_INT("d8.st1.4", st1_4, 0);
 static CONFIG_INT("d8.st1.5", st1_5, 0);
 /* 1:1: 5232 wide, 3:2 = the whole band, 12-bit, C-RAW */
-static CONFIG_INT("d8.st2.0", st2_0, 11);
-static CONFIG_INT("d8.st2.1", st2_1, 0);
+static CONFIG_INT("d8.st2.0", st2_0, RAW_1TO1_RES);
+static CONFIG_INT("d8.st2.1", st2_1, RAW_1TO1_FINE);
 static CONFIG_INT("d8.st2.2", st2_2, 12);
 static CONFIG_INT("d8.st2.3", st2_3, 1);
 static CONFIG_INT("d8.st2.4", st2_4, 2);
@@ -2443,17 +2565,38 @@ static CONFIG_INT("d8.ps.aspect", ps_aspect, 12);
 static CONFIG_INT("d8.ps.depth", ps_depth, 1);
 static CONFIG_INT("d8.ps.lossless", ps_lossless, 0);
 
+/* a fresh d8_modes config (first run, or d8_modes.cfg deleted): mlv_lite
+ * still at its own default width (1920) gets the mode's whole width.  A
+ * width chosen in mlv_lite is left alone. */
+static void raw_fresh_width(void)
+{
+    if (!module_get_config_var(raw_keys[0]) || raw_set < 0 || raw_set >= COUNT(raw_store))
+    {
+        return;
+    }
+    if (get_config_var("raw.res_x") == 4 && get_config_var("raw.res_x_fine") == 0)
+    {
+        set_config_var("raw.res_x", *raw_store[raw_set][0]);
+        set_config_var("raw.res_x_fine", *raw_store[raw_set][1]);
+        tl("fresh settings: mlv_lite's width set to the mode's whole width");
+    }
+}
+
 static void raw_store_migrate(void)
 {
     if (raw_store_ver)
     {
         return;
     }
+    raw_fresh_width();
     int * const alt[] = { &alt_0, &alt_1, &alt_2, &alt_3, &alt_4, &alt_5 };
     static const int alt_def[] = { 4, 0, 10, 0, 0, 0 };
     if (raw_set == VID_3X3 || raw_set == VID_2X2)
     {
-        for (int i = 0; i < COUNT(alt); i++)
+        /* the width only if one was chosen (old default 1920 = none:
+         * the mode's whole width stays) */
+        int width_set = alt_0 != alt_def[0] || alt_1 != alt_def[1];
+        for (int i = width_set ? 0 : 2; i < COUNT(alt); i++)
         {
             *raw_store[1 - raw_set][i] = *alt[i];
         }
@@ -2463,7 +2606,12 @@ static void raw_store_migrate(void)
         *alt[i] = alt_def[i];
     }
     /* same preset lists (mlv_lite's widest is 5796, cut to the band) */
-    *raw_store[VID_1TO1][0] = ps_res;
+    if (ps_res != 11)
+    {
+        /* a narrower preset chosen: as it was, no fine-tune */
+        *raw_store[VID_1TO1][0] = ps_res;
+        *raw_store[VID_1TO1][1] = 0;
+    }
     *raw_store[VID_1TO1][2] = ps_aspect;
     *raw_store[VID_1TO1][3] = COERCE(ps_depth, 0, 2);
     *raw_store[VID_1TO1][4] = ps_lossless ? 1 : 2;
@@ -3215,6 +3363,19 @@ static struct menu_entry d8_menu[] =
     },
 };
 
+/* its own Movie item: one setting for every mode */
+static struct menu_entry lvg_menu[] = {
+    {
+        .name       = "LiveView ISO",
+        .priv       = &lvg_on,
+        .max        = 1,
+        .choices    = CHOICES("Canon's", "Analog only"),
+        .update     = lvg_update,
+        .help       = "Analog only: LiveView without Canon's digital ISO gain - the brightness the raw records.",
+        .help2      = "Steps in whole stops in auto ISO, no brighter than 6400. Darkens Canon's own H.264 too.",
+    },
+};
+
 static unsigned int d8_init(void)
 {
     if (!is_camera("M6II", "1.1.1"))
@@ -3231,9 +3392,20 @@ static unsigned int d8_init(void)
      * settings still say full 3:2, else undo it.  Without the boot patch
      * (no marker, or Canon at another rate) d8_task patches once Canon's
      * movie settings are known */
-    full32_enabled = vid_mode == VID_3X3 && ro_3x3 == RO_32 && m6ii_full32_patched();
+    int boot_patched = m6ii_full32_patched();
+    full32_enabled = vid_mode == VID_3X3 && ro_3x3 == RO_32 && boot_patched;
     /* the boot centring (core) stays only with full 3:2 and Centred */
-    if (m6ii_c33_state())
+    if (boot_patched && !full32_enabled)
+    {
+        /* the markers said full 3:2, the settings don't (no d8_modes.cfg:
+         * the defaults, 16:9).  LiveView is usually running by now, and
+         * Canon's tables restored mid-stream froze it on a black screen
+         * (2026-12-04).  Left unclaimed, the core keeps the patch and its
+         * centring until the next LiveView stop and restores them then */
+        boot_unclaimed = 1;
+        tl("boot patch not wanted by the settings: left to the core (restored at the next LiveView stop)");
+    }
+    else if (m6ii_c33_state())
     {
         if (full32_enabled && lvpic)
         {
@@ -3252,10 +3424,6 @@ static unsigned int d8_init(void)
          * AF setup must not see them); this adds them */
         patch_tables();
     }
-    else
-    {
-        m6ii_full32_restore();
-    }
     d8_children = d8_menu[0].children;
     raw_store_migrate();
     /* earlier versions kept 1:1's settings apart: mlv_lite may still hold
@@ -3265,6 +3433,7 @@ static unsigned int d8_init(void)
     vid_menu_refresh();
     ps_take_update();
     menu_add("Movie", d8_menu, COUNT(d8_menu));
+    menu_add("Movie", lvg_menu, COUNT(lvg_menu));
     task_create("d8_task", 0x1e, 0x1000, d8_task, (void *) 0);
     task_create("d8_m1dump", 0x1c, 0x1000, m1dump_task, (void *) 0);
     return 0;
@@ -3272,6 +3441,8 @@ static unsigned int d8_init(void)
 
 static unsigned int d8_deinit(void)
 {
+    lvg_on = 0;
+    lvg_step();
     return 0;
 }
 
@@ -3322,6 +3493,8 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(alt_3)
     MODULE_CONFIG(alt_4)
     MODULE_CONFIG(alt_5)
+    MODULE_CONFIG(lvg_on)
+    MODULE_CONFIG(lvpic)
 MODULE_CONFIGS_END()
 
 MODULE_PROPHANDLERS_START()
