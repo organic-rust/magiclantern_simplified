@@ -181,6 +181,17 @@ int raw_lv_settings_still_valid();
 void raw_set_geometry(int width, int height, int skip_left, int skip_right, int skip_top, int skip_bottom);
 void raw_force_aspect_ratio(int factor_x, int factor_y);
 void raw_set_preview_rect(int x, int y, int w, int h, int obey_info_bars);
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+/* raw area for overlays (inclusive): active area, in LiveView clipped to
+ * the part shown on screen */
+void raw_get_overlay_area(int* x1, int* y1, int* x2, int* y2);
+/* raw value -> 0..255 lookup tables (zebra.c), cached per white / black
+ * level and depth; 0 if out of memory.  EV: 255 at clipping, 0 twelve EV
+ * below (the raw histogram's scale).  sqrt: square root of the signal
+ * above black (shot noise about the same everywhere) */
+uint8_t* raw_ev8_table();
+uint8_t* raw_sqrt8_table();
+#endif
 
 /* call this after you have altered the preview settings, and you want to restore the original ones */
 void raw_set_dirty(void);

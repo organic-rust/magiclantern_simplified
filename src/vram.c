@@ -160,6 +160,14 @@ static void vram_params_update_if_dirty()
     if (prev_hd_size != hd_size) vram_params_dirty = 1;
     prev_hd_size = hd_size;
     #endif
+
+    #ifdef CONFIG_M6II
+    /* bm2lv depends on movie / photo LiveView (the 16:9 band) */
+    static int prev_movie_lv = -1;
+    int movie_lv = lv && is_movie_mode();
+    if (movie_lv != prev_movie_lv) vram_params_dirty = 1;
+    prev_movie_lv = movie_lv;
+    #endif
     
     if (vram_params_dirty)
     {
@@ -449,6 +457,17 @@ void _update_vram_params()
     bm2lv.ty = hdmi_code >= 5 ? (video_mode_resolution>0 ? 30 : 60) : 0;
     bm2lv.sx = hdmi_code >= 5 ? 2048 : EXT_MONITOR_RCA ? 768 : 1024;
     bm2lv.sy = 1024 * vram_lv.height / (hdmi_code >= 5 ? 540 : 480); // no black bars at top or bottom
+#endif
+
+#ifdef CONFIG_M6II
+    /* movie LiveView: Canon's panel buffer holds the 720 x 406 picture from
+     * its row 0 (rows 406.. are stale; dump 2026-11-25), and the display
+     * shows it at screen rows 37..442 (OrcaDS preset "720x406 @37") */
+    if (lv && is_movie_mode() && hdmi_code < 5)
+    {
+        bm2lv.ty = -37;
+        bm2lv.sy = 1024;
+    }
 #endif
     
     //~ lv_ratio_num = hdmi_code >= 5 ? 16 : 3;

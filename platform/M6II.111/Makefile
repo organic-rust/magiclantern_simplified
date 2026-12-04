@@ -28,6 +28,7 @@ ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/full32_core.o
 ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/movrec_mem.o
 ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/preshoot.o
 ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/lv_mode.o
+ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/dev_yuv.o
 
 include ../Makefile
 .DEFAULT_GOAL := $(BUILD_DIR)/cam_complete

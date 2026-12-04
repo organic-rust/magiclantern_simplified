@@ -6,9 +6,18 @@
 #include "zebra.h"
 #include "imgconv.h"
 #include "greenscreen.h"
+#include "vram.h"
+#include "raw.h"
 
 CONFIG_INT( "falsecolor.draw", falsecolor_draw, 0);
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+/* raw exposure bands (draw_false_raw) by default where LiveView always has
+ * the raw stream (DIGIC 8) */
+#define FALSECOLOR_PALETTE_RAW 6
+CONFIG_INT( "falsecolor.palette", falsecolor_palette, FALSECOLOR_PALETTE_RAW);
+#else
 CONFIG_INT( "falsecolor.palette", falsecolor_palette, 0);
+#endif
 
 uint8_t false_colour[][256] = {
     {0x0E, 0x0E, 0x0E, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x36, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x13, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x02},
@@ -24,15 +33,106 @@ int falsecolor_value_ex(int palette, int i)
   return false_colour[palette][i];
 }
 
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+/* the YUV palettes' tables; the raw palette has none */
+#define FALSECOLOR_YUV_PALETTE (falsecolor_palette < FALSECOLOR_PALETTE_RAW ? falsecolor_palette : 0)
+#else
+#define FALSECOLOR_YUV_PALETTE falsecolor_palette
+#endif
+
 int falsecolor_value(int i)
 {
-  return false_colour[falsecolor_palette][i];
+  return false_colour[FALSECOLOR_YUV_PALETTE][i];
 }
 
 int falsecolor_fordraw(int i)
 {
-  return falsecolor_draw ? false_colour[falsecolor_palette][i] : COLOR_WHITE;
+  #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+  if (falsecolor_palette == FALSECOLOR_PALETTE_RAW) return COLOR_WHITE;
+  #endif
+  return falsecolor_draw ? false_colour[FALSECOLOR_YUV_PALETTE][i] : COLOR_WHITE;
 }
+
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+/* raw exposure band of a value (brightest channel, black included):
+ * red = clipped (at the white level), yellow = within 1/2 EV of clipping,
+ * light blue = within 1 EV above the noise floor (the dynamic range raw.c
+ * measured at this ISO), magenta = below the floor; else 0 (transparent) */
+static int falsecolor_raw_band(int v, int near_clip, int floor0, int floor1)
+{
+    return v >= raw_info.white_level ? COLOR_RED :
+           v >= near_clip            ? COLOR_YELLOW :
+           v <  floor0               ? COLOR_MAGENTA :
+           v <  floor1               ? COLOR_LIGHT_BLUE : 0;
+}
+
+/* false color from the raw stream: each 2x2 screen block at its brightest
+ * channel (one R G / G B quad), the bands above; between them the picture
+ * shows through.  1 if drawn (raw there). */
+static int draw_false_raw(void)
+{
+    if (!lv) return 0;
+    if (!can_use_raw_overlays()) return 0;
+    if (!raw_update_params()) return 0;
+
+    uint8_t * const bvram = bmp_vram_real();
+    if (!bvram) return 0;
+    uint8_t * const bvram_mirror = get_bvram_mirror();
+    if (!bvram_mirror) return 0;
+
+    float dr = raw_info.dynamic_range / 100.0f;
+    int near_clip = ev_to_raw(-0.5f);
+    int floor0 = ev_to_raw(-dr);
+    int floor1 = ev_to_raw(-dr + 1.0f);
+
+    /* the picture on screen only (bars stay clear), with the pixel block
+     * (8 columns, the row above for blue) inside */
+    int rx1, ry1, rx2, ry2;
+    raw_get_overlay_area(&rx1, &ry1, &rx2, &ry2);
+    ry1 += 2;
+    rx2 -= 8;
+
+    int off = get_y_skip_offset_for_overlays();
+    for(int y = os.y0 + off; y < os.y_max - off; y += 2 )
+    {
+        uint16_t * const b_row = (uint16_t*)( bvram        + BM_R(y)       );  // 2 pixels
+        uint16_t * const m_row = (uint16_t*)( bvram_mirror + BM_R(y)       );  // 2 pixels
+        int ry = BM2RAW_Y(y);
+        int row_ok = ry >= ry1 && ry <= ry2;
+
+        for (int x = os.x0; x < os.x_max; x += 2)
+        {
+            uint16_t* bp = b_row + x/2;
+            uint16_t* mp = m_row + x/2;
+            #define BP (*bp)
+            #define MP (*mp)
+            #define BN (*(bp + BMPPITCH/2))
+            #define MN (*(mp + BMPPITCH/2))
+            if (BP != 0 && BP != MP) { little_cleanup(bp, mp); continue; }
+            if (BN != 0 && BN != MN) { little_cleanup(bp + BMPPITCH/2, mp + BMPPITCH/2); continue; }
+            if ((MP & 0x80808080) || (MN & 0x80808080)) continue;
+
+            int c = 0;
+            int rx = BM2RAW_X(x);
+            if (row_ok && rx >= rx1 && rx <= rx2)
+            {
+                int r = raw_red_pixel(rx, ry);
+                int g = raw_green_pixel(rx, ry);
+                int b = raw_blue_pixel(rx, ry);
+                c = falsecolor_raw_band(MAX(MAX(r, g), b), near_clip, floor0, floor1);
+            }
+            c |= (c << 8);
+            MP = BP = c;
+            MN = BN = c;
+            #undef BP
+            #undef MP
+            #undef BN
+            #undef MN
+        }
+    }
+    return 1;
+}
+#endif
 
 extern uint8_t* get_bvram_mirror();
 
@@ -45,6 +145,13 @@ void draw_false_downsampled( void )
         if (!lv_luma_is_accurate()) return;
     }
     
+    #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+    if (falsecolor_palette == FALSECOLOR_PALETTE_RAW && draw_false_raw())
+    {
+        return;
+    }
+    #endif
+
     // exception: green screen palette is not fixed
     if (falsecolor_palette == 5)
     {
@@ -59,7 +166,7 @@ void draw_false_downsampled( void )
     if (!bvram_mirror) return;
 
     uint8_t * const lvram = get_yuv422_vram()->vram;
-    uint8_t* fc = false_colour[falsecolor_palette];
+    uint8_t* fc = false_colour[FALSECOLOR_YUV_PALETTE];
 
     int off = get_y_skip_offset_for_overlays();
     for(int y = os.y0 + off; y < os.y_max - off; y += 2 )
@@ -107,14 +214,33 @@ char* falsecolor_palette_name()
         falsecolor_palette == 2 ? "50-55%" :
         falsecolor_palette == 3 ? "67-72%" :
         falsecolor_palette == 4 ? "Banding detection" :
-        falsecolor_palette == 5 ? "GreenScreen" : "Unk";
+        falsecolor_palette == 5 ? "GreenScreen" :
+        falsecolor_palette == 6 ? "RAW exposure" : "Unk";
 }
 
 void falsecolor_palette_preview(int x, int y)
 {
+    #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+    if (falsecolor_palette == FALSECOLOR_PALETTE_RAW)
+    {
+        /* the bands along 12 EV below clipping (the noise floor at the
+         * measured dynamic range, else 11 EV), black where transparent */
+        int dr = raw_info.dynamic_range > 0 ? raw_info.dynamic_range : 1100;
+        for (int i = 0; i < 256; i++)
+        {
+            int ev100 = i * 1200 / 255 - 1200;      /* 0.01 EV */
+            int c = i == 255         ? COLOR_RED :
+                    ev100 >= -50     ? COLOR_YELLOW :
+                    ev100 <  -dr     ? COLOR_MAGENTA :
+                    ev100 <  -dr+100 ? COLOR_LIGHT_BLUE : COLOR_BLACK;
+            draw_line(x + i, y, x + i, y + font_large.height - 2, c);
+        }
+        return;
+    }
+    #endif
     for (int i = 0; i < 256; i++)
     {
-        draw_line(x + i, y, x + i, y + font_large.height - 2, false_colour[falsecolor_palette][i]);
+        draw_line(x + i, y, x + i, y + font_large.height - 2, false_colour[FALSECOLOR_YUV_PALETTE][i]);
     }
 }
 

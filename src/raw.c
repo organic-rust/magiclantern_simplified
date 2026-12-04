@@ -2042,7 +2042,7 @@ void raw_set_preview_rect(int x, int y, int w, int h, int obey_info_bars)
         /* movie LiveView is 16:9: Canon shows it on rows 38..442 of the
          * 3:2 screen, bars above and below; os stays the whole screen
          * (ML's own bars are placed from it) */
-        top_margin    = 38;
+        top_margin    = 37;             /* 720 x 406 at row 37 (vram.c) */
         bottom_margin = 37;
     }
     #endif
@@ -2057,6 +2057,27 @@ void raw_set_preview_rect(int x, int y, int w, int h, int obey_info_bars)
     lv2raw.tx = x - LV2RAW_DX(x0_lv);
     lv2raw.ty = y - LV2RAW_DY(y0_lv);
 }
+
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+/* the raw area raw overlays read (inclusive bounds): the active area, and
+ * in LiveView only the part on screen - the preview window above.  In the
+ * centred 3:2 read-outs Mem1 has rows above and below what Canon shows;
+ * the screen has its bars there. */
+void raw_get_overlay_area(int* x1, int* y1, int* x2, int* y2)
+{
+    *x1 = raw_info.active_area.x1;
+    *y1 = raw_info.active_area.y1;
+    *x2 = raw_info.active_area.x2 - 1;
+    *y2 = raw_info.active_area.y2 - 1;
+    if (lv && preview_rect_w > 0 && preview_rect_h > 0)
+    {
+        *x1 = MAX(*x1, preview_rect_x);
+        *y1 = MAX(*y1, preview_rect_y);
+        *x2 = MIN(*x2, preview_rect_x + preview_rect_w - 1);
+        *y2 = MIN(*y2, preview_rect_y + preview_rect_h - 1);
+    }
+}
+#endif
 
 /* fixme: external calls to this are not exactly thread safe
  * and they can be overwritten any time by raw_update_params */
@@ -2125,6 +2146,26 @@ raw_set_geometry(int width, int height, int skip_left, int skip_right, int skip_
             preview_skip_top += (raw_info.jpeg.height - vram_hd.height / zoom_corr) / 2 - delta_y;
             preview_width = vram_hd.width / zoom_corr;
             preview_height = vram_hd.height / zoom_corr;
+        }
+    }
+#endif
+
+#if defined(CONFIG_M6II) && defined(RAW_LV_SOURCE_MEM1)
+    /* movie LiveView shows the window RawPro develops (Canon's tables, with
+     * the 3:2 read-outs' patches: 1080p 52 / 44 2320 x 1300, 3x3 3:2
+     * centred 52 / 166, 2x2 3:2 centred 78 / 222 3480 x 1952 ...), not
+     * the whole Mem1 frame: raw overlays line up with the picture */
+    if (lv && is_movie_mode() && lv_dispsize == 1)
+    {
+        extern int m6ii_lv_dev_window(int *x, int *y, int *w, int *h);
+        int wx, wy, ww, wh;
+        if (m6ii_lv_dev_window(&wx, &wy, &ww, &wh) &&
+            wx >= 0 && wy >= 0 && wx + ww <= width && wy + wh <= height)
+        {
+            preview_skip_left = wx;
+            preview_skip_top = wy;
+            preview_width = ww;
+            preview_height = wh;
         }
     }
 #endif
@@ -3583,6 +3624,10 @@ int can_use_raw_overlays_menu()
 #ifdef CONFIG_RAW_LIVEVIEW
     if (is_movie_mode())
     {
+        #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+        /* the overlay task turns raw LiveView on for them (zebra.c) */
+        return 1;
+        #endif
         /* in movie mode, raw overlays don't make much sense for H.264 video, so only show them for raw video */
         if (lv && raw_lv_is_enabled())
             return 1;

@@ -31,6 +31,31 @@
 #define FEATURE_GLOBAL_DRAW
 #define FEATURE_CROPMARKS
 
+// Overlays.  The measuring ones read the raw stream in LiveView (Mem1, the
+// sensor head, before Canon's gains / WB / shading; in movie mode too, see
+// CONFIG_RAW_LV_OVERLAYS_IN_MOVIE) and fall back to Canon's developed YUV
+// where it isn't there: zebras, spotmeter, histogram, waveform, false color
+// ("RAW exposure" palette), focus peaking.  The vectorscope is chroma: YUV.
+// Not FEATURE_ZEBRA_FAST: DIGIC 4/5 zebra registers (0xC0F140cc).
+#define FEATURE_ZEBRA
+#define FEATURE_RAW_ZEBRAS
+#define FEATURE_FOCUS_PEAK
+#define FEATURE_SPOTMETER
+#define FEATURE_RAW_SPOTMETER
+#define FEATURE_FALSE_COLOR
+#define FEATURE_HISTOGRAM
+#define FEATURE_RAW_HISTOGRAM
+#define FEATURE_WAVEFORM
+#define FEATURE_VECTORSCOPE
+// Magic Zoom from the raw stream into ML's overlay (zebra.c,
+// CONFIG_RAW_MAGIC_ZOOM): Canon's HD buffer, which the YUV one copies
+// from, isn't known on DIGIC 8
+#define FEATURE_MAGIC_ZOOM
+// Canon's level sensor (CONFIG_ELECTRONIC_LEVEL, internals.h)
+#define FEATURE_LEVEL_INDICATOR
+// debug: overlay loop frame rate
+#define FEATURE_SHOW_OVERLAY_FPS
+
 // Enable remapping ROM pages to RAM
 #define CONFIG_SGI_HANDLERS
 #define CONFIG_MMU_REMAP

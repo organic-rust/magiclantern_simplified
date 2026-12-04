@@ -82,3 +82,30 @@
 
 #define CONFIG_TASK_STRUCT_V2_SMP
 #define CONFIG_TASK_ATTR_STRUCT_V5
+
+/** Canon's level sensor: PROP_ROLLING_PITCHING_LEVEL (0x80030039, 6 bytes:
+ * status, posture, roll, pitch), switched on / off with
+ * GUI_SetRollingPitchingLevelStatus (stubs.S) */
+#define CONFIG_ELECTRONIC_LEVEL
+
+/** raw LiveView reads Mem1, which Canon writes in every movie LiveView mode
+ * (photo: lv_save_raw turns it on): the raw overlays use it in movie mode
+ * too, not only with raw video (zebra.c, raw.c) */
+#define CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+
+/** Magic Zoom drawn from the raw stream into ML's overlay (zebra.c) */
+#define CONFIG_RAW_MAGIC_ZOOM
+
+/** no zoom (magnify) button event is known (gui.h BGMT_PRESS_ZOOM_IN is a
+ * placeholder): Magic Zoom is triggered by half-shutter / focus ring */
+#define CONFIG_ZOOM_BTN_NOT_WORKING_WHILE_RECORDING
+
+/** patch_mmu.c's static remap space without 64 kB alignment (aligned at run
+ * time inside a buffer 64 kB larger): the alignment padded _bss_end, which
+ * boot-d678.c reserves, by up to ~150 kB */
+#define CONFIG_MMU_SPACE_UNALIGNED
+
+/** Magic Zoom in colour from MvDevelopDs's full-size frame (dev_yuv.c),
+ * drawn straight into ML's RGBA layer (bmp.c leaves the box alone) */
+#define CONFIG_RGBA_OVERLAY_HOLE
+#define CONFIG_DEV_YUV_MAGIC_ZOOM

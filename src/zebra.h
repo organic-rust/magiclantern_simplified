@@ -128,4 +128,9 @@ struct raw_highlight_info
  */
 extern void zebra_highlight_raw_advanced(struct raw_highlight_info * raw_highlight_info);
 
+#ifdef FEATURE_SHOW_OVERLAY_FPS
+/* overlay loop frame rate, refreshed from shoot.c every 10 s */
+void update_lv_fps();
+#endif
+
 #endif //_zebra_h_

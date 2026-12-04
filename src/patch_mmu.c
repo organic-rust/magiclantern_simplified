@@ -32,10 +32,23 @@
 //   0x300 padding
 //   0x400 per L2 table (0x400 aligned) // need one per 1MB region containing remaps
 // sizeof(struct mmu_L2_page_info)
+#ifdef CONFIG_MMU_SPACE_UNALIGNED
+// M6II: no 64 kB alignment, 64 kB more instead - calc_mmu_globals aligns
+// inside the buffer.  aligned(0x10000) put all of .bss on a 64 kB
+// boundary and left up to 2 x 64 kB holes around this array; boot-d678.c
+// reserves up to _bss_end, and code growth then moved it a whole 64 kB
+// step (2026-11-25: _bss_end 0x140000 -> 0x151200, boot hang)
+static uint8_t generic_mmu_space[MMU_PAGE_SIZE + MMU_L1_TABLE_SIZE
+                                 + 0x300 + MMU_L2_TABLE_SIZE
+                                 + sizeof(struct mmu_L2_page_info)
+                                 + MMU_PAGE_SIZE]
+               __attribute__((aligned(0x400)));
+#else
 static uint8_t generic_mmu_space[MMU_PAGE_SIZE + MMU_L1_TABLE_SIZE
                                  + 0x300 + MMU_L2_TABLE_SIZE
                                  + sizeof(struct mmu_L2_page_info)]
                __attribute__((aligned(0x10000)));
+#endif
 #endif
 
 #include "platform/mmu_patches.h"

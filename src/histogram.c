@@ -57,22 +57,40 @@ void FAST hist_build_raw()
      * 12 stops below that: first bin (0)
      * raw_to_ev returns 0 at white level or above,
      * and negative floating point values below */
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+    /* from the cached EV table (zebra.c): not 16 kB of stack and 16384
+     * log2s per histogram */
+    uint8_t* ev8 = raw_ev8_table();
+    if (!ev8) return;
+    #define R2EV(v) ((ev8[(v) & 0x3FFF] * (HIST_WIDTH-1) + 127) / 255)
+
+    /* the picture on screen only */
+    int ax1, ay1, ax2, ay2;
+    raw_get_overlay_area(&ax1, &ay1, &ax2, &ay2);
+    ay1 += 2;
+    ax2 -= 8;
+#else
     char r2ev[16384];
     for (int i = 0; i < 16384; i++)
     {
         r2ev[i] = COERCE((raw_to_ev(i) + 12) * (HIST_WIDTH-1) / 12, 0, HIST_WIDTH-1);
         qprintf("[HIST] RAW %d => %d (white=%d)\n", i, r2ev[i], raw_info.white_level);
     }
+    #define R2EV(v) r2ev[v]
+
+    int ax1 = raw_info.active_area.x1+8, ay1 = raw_info.active_area.y1+8;
+    int ax2 = raw_info.active_area.x2-8, ay2 = raw_info.active_area.y2-8;
+#endif
 
     for (int i = os.y0; i < os.y_max; i += step)
     {
         int y = BM2RAW_Y(i);
-        if (y < raw_info.active_area.y1+8 || y > raw_info.active_area.y2-8) continue;
+        if (y < ay1 || y > ay2) continue;
 
         for (int j = os.x0; j < os.x_max; j += 8)
         {
             int x = BM2RAW_X(j);
-            if (x < raw_info.active_area.x1+8 || x > raw_info.active_area.x2-8) continue;
+            if (x < ax1 || x > ax2) continue;
 
             int r = raw_red_pixel_dark(x, y);
             int g = raw_green_pixel_dark(x, y);
@@ -81,9 +99,9 @@ void FAST hist_build_raw()
             /* ignore bad pixels */
             if (r == 0 || g == 0 || b == 0) continue;
 
-            int ir = r2ev[r];
-            int ig = r2ev[g];
-            int ib = r2ev[b];
+            int ir = R2EV(r);
+            int ig = R2EV(g);
+            int ib = R2EV(b);
             
             histogram.hist_r[ir]++;
             histogram.hist_g[ig]++;
@@ -93,11 +111,11 @@ void FAST hist_build_raw()
     }
     
     /* in dark areas, spread the histogram count to show solid histogram instead of isolated bars */
-    for (int i = 0; i < 5000; i++)
+    for (int i = 1; i < 5000; i++)
     {
-        int ev0 = r2ev[i];
-        int evplus = r2ev[i+1];
-        int evminus = r2ev[i-1];
+        int ev0 = R2EV(i);
+        int evplus = R2EV(i+1);
+        int evminus = R2EV(i-1);
         if (evplus - evminus > 2) /* will there be a gap? fill it */
         {
             int num_bins = evplus - evminus - 1;
@@ -116,6 +134,8 @@ void FAST hist_build_raw()
         }
     }
     
+    #undef R2EV
+
     for (int i = 0; i < HIST_WIDTH; i++)
     {
         histogram.max = MAX(histogram.max, histogram.hist_r[i]);

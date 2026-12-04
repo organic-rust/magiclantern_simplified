@@ -88,13 +88,25 @@
 
     uint8_t* bmp_vram_real()
     {
+    #ifdef FEATURE_VRAM_RGBA
+        /* D678: ML draws into its own 8-bit buffer (bmp_vram), converted to
+         * the RGBA layer by refresh_yuv_from_rgb.  bmp_vram_raw() is that
+         * layer's 32-bit pixel memory: 8-bit writes there (zebras, peaking,
+         * false color, Magic Zoom - everything using bmp_vram_real) landed
+         * in the wrong buffer and were overwritten by the next refresh */
+        return bmp_vram();
+    #else
         return (uint8_t *)((uintptr_t)BMP_VRAM_START(bmp_vram_raw()) + BMP_HDMI_OFFSET);
+    #endif
     }
 
     /** Returns a pointer to idle BMP vram */
     uint8_t* bmp_vram_idle()
     {
-    #if defined(CONFIG_1100D) || defined(CONFIG_100D) // This fixes "dirty" LCD output for 100D
+    #ifdef FEATURE_VRAM_RGBA
+        /* no idle buffer: real ^ 0x80000 isn't ML's memory here */
+        return bmp_vram();
+    #elif defined(CONFIG_1100D) || defined(CONFIG_100D) // This fixes "dirty" LCD output for 100D
         return (uint8_t *)((((uintptr_t)bmp_vram_real() + 0x80000) ^ 0x80000) - 0x80000);
     #else
         return (uint8_t *)((uintptr_t)bmp_vram_real() ^ 0x80000);
@@ -199,6 +211,19 @@ void bmp_idle_copy(int direction, int fullsize)
 // but this struct is not yet determined for 200D
 extern int XimrExe(void *);
 extern struct semaphore *winsys_sem;
+#ifdef CONFIG_RGBA_OVERLAY_HOLE
+/* screen rectangle (BMP coordinates) the refresh doesn't convert: drawn
+ * straight into the RGBA layer by its owner; w = 0: none */
+volatile int rgba_hole_x, rgba_hole_y, rgba_hole_w, rgba_hole_h;
+
+/* the RGBA layer's pixel at screen (x, y): 0xAARRGGBB, or 0 */
+uint32_t* bmp_rgba_pixel_ptr(int x, int y)
+{
+    if (!rgb_vram_info) return 0;
+    return (uint32_t*)rgb_vram_info->bitmap_data + (y - BMP_H_MINUS) * BMPPITCH + (x - BMP_W_MINUS);
+}
+#endif
+
 void refresh_yuv_from_rgb(void)
 {
     // get our indexed buffer, convert into our real rgb buffer
@@ -218,6 +243,28 @@ void refresh_yuv_from_rgb(void)
 #if !defined(CONFIG_INSTALLER)
     if(zebra_should_run()){
         // always draw our stuff, including full alpha
+        #ifdef CONFIG_RGBA_OVERLAY_HOLE
+        if (rgba_hole_w > 0)
+        {
+            /* a rectangle drawn straight into the RGBA layer (Magic Zoom in
+             * colour, zebra.c): leave it alone */
+            uint32_t hx0 = rgba_hole_x - BMP_W_MINUS, hx1 = hx0 + rgba_hole_w;
+            uint32_t hy0 = rgba_hole_y - BMP_H_MINUS, hy1 = hy0 + rgba_hole_h;
+            for (uint32_t y = 0; y < BMP_VRAM_SIZE / BMPPITCH; y++)
+            {
+                for (uint32_t x = 0; x < BMPPITCH; x++)
+                {
+                    if (y < hy0 || y >= hy1 || x < hx0 || x >= hx1)
+                    {
+                        *rgb_data = indexed2rgb(*b);
+                    }
+                    rgb_data++;
+                    b++;
+                }
+            }
+        }
+        else
+        #endif
         for (size_t n = 0; n < BMP_VRAM_SIZE; n++){
             *rgb_data++ = indexed2rgb(*b);
             b++;

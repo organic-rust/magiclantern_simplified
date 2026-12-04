@@ -255,6 +255,12 @@ THUMB_FN(0xe06666ba, algs_start_decode)         // StartDecodeForInner(sample, s
 THUMB_FN(0xe0666778, algs_get_encode_data)      // (handle, &n, &addrs, &sizes): handle[6..8]; 7 if bad signature ("mvrGetCRXEncodeDataCBR")
 THUMB_FN(0xe058c332, prop_register_slave)
 THUMB_FN(0xe058c400, _prop_request_change)
+/* electronic level: logs "GUI_SetRollingPitchingLevelStatus Status(%d)"
+ * ("..(%d) skip!" if unchanged); requests PROP_ROLLING_PITCHING_LEVEL
+ * (0x80030039, literal 0x80030044 - 0xb) with 6 bytes, the first = the
+ * argument (0 on, 1 off), as ML's electronic_level.c expects.  Callers
+ * FUN_e0788cd0 / FUN_e0788fce (Canon's level display) */
+THUMB_FN(0xe0570c3a, GUI_SetRollingPitchingLevelStatus)
 /* debug eventproc "lv_set_fixed_movie" (table at 0xE151797C): (&v) logs
  * "SetFixedMovie(%d)", sets PROP_FIXED_MOVIE = v and 0x8004001C = v ? 2 : 1;
  * LiveView changes mode only at its next start (lv_mode.c) */

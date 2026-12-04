@@ -117,3 +117,79 @@ int lv_set_movie_mode(int movie)
     lvm_log(ok ? "done: ok" : "done: FAILED");
     return ok;
 }
+
+/* The raw window movie LiveView develops and shows, in Mem1 (raw LV)
+ * coordinates - for raw overlays (zebras, peaking, false color, histogram)
+ * to line up with the picture.  Read from Canon's own tables, as RawPro
+ * uses them at the LiveView start (values ML patched through the MMU
+ * included: the 3x3 / 2x2 3:2 read-outs, centred or not):
+ *   MvRawProPath state 0x1A6FC: +0x1C drive mode code, per-code records
+ *   of 0x18 bytes at +0x54, [0] = the stage index (PprchMode);
+ *   PprchCommonDs (FUN_e06224c0): index -> key, table 0xE14A17F4 (16 B):
+ *   indexes 0..0xE, and 0x19..0x1F 10 entries lower (0x20..0x22 fail its
+ *   assert; 0x23 is in another table: not handled);
+ *   PprchMvRawProDs (FUN_e069438e): key -> descriptor via the pairs at
+ *   0xE14DDE54, descriptors 0xE14DDEAC (20 B: flags, geometry, out);
+ *   geometry {frame w, h, 1, x, y, w, h, ..} = RawPro's active area in the
+ *   frame Mem1 writes; out {x, y, w, h, 1, 1, 1, 1, ..} = the window
+ *   development reads from it (e.g. 1080p: 48 + 4, 41 + 3, 2320 x 1300).
+ * Movie records only (out words 4-7 = 1: no resize); photo LiveView's
+ * records scale (160 / 193) and aren't handled.  1 and the window, or 0. */
+int m6ii_lv_dev_window(int *x, int *y, int *w, int *h)
+{
+    int code = MEM(0x1A6FC + 0x1C);
+    if (code < 0 || code > 0x10)
+    {
+        return 0;
+    }
+    uint32_t idx = MEM(0x1A6FC + 0x54 + code * 0x18);
+    uint32_t key;
+    if (idx < 0xF)
+    {
+        key = 0xE14A17F4 + idx * 16;
+    }
+    else if (idx >= 0x19 && idx <= 0x1F)
+    {
+        key = 0xE14A17F4 + idx * 16 - 0xA0;
+    }
+    else
+    {
+        return 0;
+    }
+    if (MEM(key + 12) != 0)
+    {
+        return 0;                       /* the one-entry list (photo keys) */
+    }
+    uint32_t k0 = MEM(key);
+    for (int i = 0; i < 11; i++)
+    {
+        if (MEM(0xE14DDE54 + 8 * i) != k0)
+        {
+            continue;
+        }
+        uint32_t desc = 0xE14DDEAC + MEM(0xE14DDE54 + 8 * i + 4) * 20;
+        uint32_t geo = MEM(desc + 8), out = MEM(desc + 12);
+        if ((geo >> 24) != 0xE1 || (out >> 24) != 0xE1)
+        {
+            return 0;
+        }
+        for (int k = 4; k < 8; k++)
+        {
+            if (MEM(out + 4 * k) != 1)
+            {
+                return 0;               /* a resizing (photo) record */
+            }
+        }
+        int ww = MEM(out + 8), hh = MEM(out + 12);
+        if (ww <= 0 || hh <= 0 || (int) MEM(geo) <= 0)
+        {
+            return 0;                   /* no output record (Canon's key 7) */
+        }
+        *x = MEM(geo + 12) + MEM(out);
+        *y = MEM(geo + 16) + MEM(out + 4);
+        *w = ww;
+        *h = hh;
+        return 1;
+    }
+    return 0;
+}

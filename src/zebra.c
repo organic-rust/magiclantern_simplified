@@ -36,6 +36,9 @@
 #include "math.h"
 #include "beep.h"
 #include "raw.h"
+#ifdef CONFIG_RAW_MAGIC_ZOOM
+#include "raw_layout.h"
+#endif
 #include "shoot.h"
 #include "focus.h"
 #include "lvinfo.h"
@@ -112,6 +115,11 @@ int FAST get_y_skip_offset_for_overlays()
     // in liveview, try not to overlap top and bottom bars
     int off = 0;
     if (lv && is_movie_mode() && video_mode_resolution <= 1) off = os.off_169;
+    #ifdef CONFIG_M6II
+    /* movie LiveView is always the 16:9 band (vram.c): the YUV buffer has
+     * nothing for the bars */
+    if (lv && is_movie_mode()) off = MAX(off, 37);
+    #endif
     int t = get_ml_topbar_pos();
     int b = get_ml_bottombar_pos();
     int mid = os.y0 + (os.y_ex >> 1);
@@ -129,6 +137,11 @@ int FAST get_y_skip_offset_for_histogram()
     // in liveview, try not to overlap top and bottom bars
     int off = 0;
     if (lv && is_movie_mode() && video_mode_resolution <= 1) off = os.off_169;
+    #ifdef CONFIG_M6II
+    /* movie LiveView is always the 16:9 band (vram.c): the YUV buffer has
+     * nothing for the bars */
+    if (lv && is_movie_mode()) off = MAX(off, 37);
+    #endif
     return off;
 }
 
@@ -193,6 +206,8 @@ static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 99 );
 static CONFIG_INT( "zebra.thr.lo",    zebra_level_lo, 0 );
 static CONFIG_INT( "zebra.rec", zebra_rec,  1 );
 static CONFIG_INT( "zebra.raw.under", zebra_raw_underexposure,  1 );
+/* 0 = off, 1 = clipped (white level), 2.. = 1/3, 2/3, 1, 2 EV below it */
+static CONFIG_INT( "zebra.raw.over", zebra_raw_overexposure,  1 );
 
 #define MZ_ZOOM_WHILE_RECORDING 1
 #define MZ_ZOOMREC_N_FOCUS_RING 2
@@ -335,6 +350,17 @@ static CONFIG_INT( "waveform.draw", waveform_draw,
 static CONFIG_INT( "waveform.size", waveform_size,  0 );
 static CONFIG_INT( "waveform.bg",   waveform_bg,    COLOR_ALMOST_BLACK ); // solid black
 
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+/* measuring overlays from the raw stream where it's there (DIGIC 8:
+ * always in LiveView), else from Canon's developed YUV picture */
+static CONFIG_INT( "waveform.raw",  waveform_raw,   1 );
+static CONFIG_INT( "focus.peaking.raw", focus_peaking_raw, 1 );
+static int waveform_is_raw = 0;           /* the last one was built from raw */
+#else
+#define waveform_raw 0
+#define focus_peaking_raw 0
+#endif
+
 int histogram_or_small_waveform_enabled()
 {
     return 
@@ -363,7 +389,11 @@ static CONFIG_INT( "clear.preview.delay", clearscreen_delay, 1000); // ms
 
 static CONFIG_INT( "spotmeter.size",        spotmeter_size, 5 );
 static CONFIG_INT( "spotmeter.draw",        spotmeter_draw, 1 );
+#if defined(CONFIG_RAW_LV_OVERLAYS_IN_MOVIE) && defined(FEATURE_RAW_SPOTMETER)
+static CONFIG_INT( "spotmeter.formula",     spotmeter_formula, 3 ); // raw: EV below clipping
+#else
 static CONFIG_INT( "spotmeter.formula",     spotmeter_formula, 0 ); // 0 percent, 1 IRE AJ, 2 IRE Piers
+#endif
 static CONFIG_INT( "spotmeter.position",        spotmeter_position, 1 ); // fixed / attached to AF frame
 
 //~ static CONFIG_INT( "unified.loop", unified_loop, 2); // temporary; on/off/auto
@@ -526,6 +556,111 @@ static inline void waveform_add_pixel(int x, int Y)
 }
 #endif
 
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+/* raw value -> 0..255 lookup tables for the raw overlays (raw.h): rebuilt
+ * when the white / black level or the depth change; call with
+ * raw_update_params done.  Values at or below black: 0.
+ *   EV: 255 at the white level, 0 twelve stops below it, the raw
+ *       histogram's scale - waveform, histogram;
+ *   sqrt: square root of the signal above black, 255 at white - shot
+ *       noise is then about the same size at every brightness, so one
+ *       edge threshold fits shadows and highlights - peaking, Magic Zoom. */
+struct raw_lut8
+{
+    uint8_t* lut;
+    int white, black, bpp;
+};
+
+static uint8_t* raw_lut8_update(struct raw_lut8* t, int sqrt_scale)
+{
+    if (!t->lut)
+    {
+        uint8_t* lut = malloc(16384);
+        if (!lut) return 0;
+        if (t->lut)
+        {
+            free(lut);                  /* another overlay task was first */
+        }
+        else
+        {
+            t->white = -1;
+            t->lut = lut;
+        }
+    }
+    int white = raw_info.white_level, black = raw_info.black_level;
+    if (t->white != white || t->black != black || t->bpp != raw_info.bits_per_pixel)
+    {
+        float range = MAX(white - black, 1);
+        for (int i = 0; i < 16384; i++)
+        {
+            int v = 0;
+            if (i > black)
+            {
+                v = sqrt_scale ? (int)(sqrtf((i - black) / range) * 255.0f + 0.5f)
+                               : (int)((raw_to_ev(i) + 12) * 255 / 12);
+            }
+            t->lut[i] = COERCE(v, 0, 255);
+        }
+        t->black = black;
+        t->bpp = raw_info.bits_per_pixel;
+        t->white = white;
+    }
+    return t->lut;
+}
+
+uint8_t* raw_ev8_table()
+{
+    static struct raw_lut8 t;
+    return raw_lut8_update(&t, 0);
+}
+
+uint8_t* raw_sqrt8_table()
+{
+    static struct raw_lut8 t;
+    return raw_lut8_update(&t, 1);
+}
+#endif
+
+#if defined(FEATURE_WAVEFORM) && defined(CONFIG_RAW_LV_OVERLAYS_IN_MOVIE)
+/* waveform from the raw stream: every sample at its brightest channel
+ * (R, G or B), on the raw histogram's EV scale - the top row is clipping,
+ * the bottom 12 EV below it; the scale lines (1/4, 1/2, 3/4) sit at -3,
+ * -6 and -9 EV.  One sample per waveform column (4 screen pixels) on every
+ * other screen row, the picture area only.  1 if built. */
+static int waveform_build_raw()
+{
+    if (!waveform) return 0;
+    if (!raw_update_params()) return 0;
+    uint8_t* ev8 = raw_ev8_table();
+    if (!ev8) return 0;
+
+    int x1, y1, x2, y2;
+    raw_get_overlay_area(&x1, &y1, &x2, &y2);
+
+    int off = get_y_skip_offset_for_histogram();
+    for (int i = os.y0 + off; i < os.y_max - off; i += 2)
+    {
+        int y = BM2RAW_Y(i);
+        if (y < y1 + 2 || y > y2) continue;
+
+        for (int j = os.x0; j < os.x_max; j += 4)
+        {
+            int x = BM2RAW_X(j);
+            if (x < x1 || x > x2 - 8) continue;
+
+            int r = raw_red_pixel(x, y);
+            int g = raw_green_pixel(x, y);
+            int b = raw_blue_pixel(x, y);
+            int v = MAX(MAX(r, g), b);
+            int row = (ev8[v & 0x3FFF] * WAVEFORM_HEIGHT) >> 8;
+            uint8_t* w = &WAVEFORM(((j - os.x0) * WAVEFORM_WIDTH) / os.x_ex, row);
+            if ((*w) < 250) (*w)++;
+        }
+    }
+    return 1;
+}
+#endif
+
 #if defined(FEATURE_HISTOGRAM)
 static void
 hist_build()
@@ -560,14 +695,33 @@ hist_build()
         hist_build_raw();
     }
     #endif
-    
+
     histogram.is_rgb =
         histogram.is_raw ||    /* RAW histogram is always RGB-based */
         ((hist_type == 1 ||    /* Use YUV RGB histogram if selected */
           hist_type == 2) &&   /* Fall back to YUV RGB if we can't use the RAW RGB histogram */
          !EXT_MONITOR_RCA);    /* However, we cannot use YUV RGB histogram on RCA monitors, because they use YUV411 instead of YUV422 */
-    
-    if (!waveform_draw && !vectorscope_draw && (!hist_draw || histogram.is_raw))
+
+    #ifdef FEATURE_WAVEFORM
+    /* the waveform from the raw stream if asked for and there; else below,
+     * from the developed YUV picture */
+    int waveform_yuv = waveform_draw;
+    #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+    waveform_is_raw = 0;
+    if (waveform_draw && waveform_raw && lv && can_use_raw_overlays() && waveform_build_raw())
+    {
+        waveform_yuv = 0;
+        waveform_is_raw = 1;
+    }
+    #endif
+    #else
+    const int waveform_yuv = 0;
+    #endif
+    #ifndef FEATURE_VECTORSCOPE
+    const int vectorscope_draw = 0;
+    #endif
+
+    if (!waveform_yuv && !vectorscope_draw && (!hist_draw || histogram.is_raw))
     {
         /* optimization: no YUV-based histogram/waveform/scope enabled
          * => no need to scan the entire image */
@@ -594,17 +748,18 @@ hist_build()
             }
             
             #ifdef FEATURE_WAVEFORM
-            if (waveform_draw) 
+            if (waveform_yuv)
             {
                 waveform_add_pixel(x, Y);
             }
             #endif
-            
+
             #ifdef FEATURE_VECTORSCOPE
             if (vectorscope_draw)
             {
-                int8_t U = (pixel >>  0) & 0xFF;
-                int8_t V = (pixel >> 16) & 0xFF;
+                /* signed chroma (DIGIC 6-8 store it with a +128 offset) */
+                int8_t U = UYVY_GET_U(pixel);
+                int8_t V = UYVY_GET_V(pixel);
                 vectorscope_addpixel(Y, U, V);
             }
             #endif
@@ -616,8 +771,26 @@ hist_build()
 
 #ifdef FEATURE_RAW_ZEBRAS
 
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+static CONFIG_INT("raw.zebra", raw_zebra_enable, 1); /* 1 = always, 2 = photo only */
+#else
 static CONFIG_INT("raw.zebra", raw_zebra_enable, 2); /* 1 = always, 2 = photo only */
+#endif
 #define RAW_ZEBRA_ENABLE (raw_zebra_enable == 1 || (raw_zebra_enable == 2 && !lv))
+
+/* raw value above which RAW zebras show overexposure (r/g/b > it) */
+static int raw_zebra_over_threshold(int white)
+{
+    static const int below_x3[] = { 0, 0, 1, 2, 3, 6 };    /* EV * 3 */
+    int k = COERCE(zebra_raw_overexposure, 0, COUNT(below_x3) - 1);
+    if (!k) return 1 << 30;     /* off */
+    /* clipped: at the white level.  Callers test "> threshold", and on the
+     * M6II the white level is the clip value itself (HEAD clips at
+     * exactly 16380), so a clipped photosite never exceeded it */
+    if (k == 1) return white - 1;
+    int black = raw_info.black_level;
+    return black + (int) ((white - black) * powf(2, -below_x3[k] / 3.0f));
+}
 
 static void FAST draw_zebras_raw()
 {
@@ -628,7 +801,7 @@ static void FAST draw_zebras_raw()
     uint8_t * bvram = bmp_vram();
     if (!bvram) return;
 
-    int white = raw_info.white_level;
+    int white = raw_zebra_over_threshold(raw_info.white_level);
     int underexposed = zebra_raw_underexposure ? ev_to_raw(- (raw_info.dynamic_range - (zebra_raw_underexposure - 1) * 100) / 100.0) : 0;
     
     int zoom0 = (int32_t)MEM(IMGPLAY_ZOOM_LEVEL_ADDR); /* stop when zooming in playback */
@@ -810,7 +983,17 @@ static void FAST draw_zebras_raw_lv()
 
     int white = raw_info.white_level;
     if (white > 16383) white = 15000;
+    white = raw_zebra_over_threshold(white);
     int underexposed = zebra_raw_underexposure ? ev_to_raw(- (raw_info.dynamic_range - (zebra_raw_underexposure - 1) * 100) / 100.0) : 0;
+
+    int ax1 = raw_info.active_area.x1, ay1 = raw_info.active_area.y1;
+    int ax2 = raw_info.active_area.x2, ay2 = raw_info.active_area.y2;
+    #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+    /* the picture on screen only: no zebras on the bars */
+    raw_get_overlay_area(&ax1, &ay1, &ax2, &ay2);
+    ay1 += 2;
+    ax2 -= 8;
+    #endif
 
     int off = get_y_skip_offset_for_overlays();
     for(int i = os.y0 + off; i < os.y_max - off; i += 2 )
@@ -822,7 +1005,7 @@ static void FAST draw_zebras_raw_lv()
         uint64_t* mp;  // through mirror
 
         int y = BM2RAW_Y(i);
-        if (y < raw_info.active_area.y1 || y > raw_info.active_area.y2) continue;
+        if (y < ay1 || y > ay2) continue;
         
         for (int j = os.x0; j < os.x_max; j += 8)
         {
@@ -837,7 +1020,7 @@ static void FAST draw_zebras_raw_lv()
             
             int x = BM2RAW_X(j);
             
-            if (x < raw_info.active_area.x1 || x > raw_info.active_area.x2) continue;
+            if (x < ax1 || x > ax2) continue;
             
             /* for dual ISO: use dark lines for overexposure and bright lines for underexposure */
             int r = raw_red_pixel_dark(x, y);
@@ -973,6 +1156,53 @@ waveform_draw_image(
 
     int i, y;
 
+    /* the small one (54 rows for 120): each screen row adds up the 2-3
+     * waveform rows on it.  Drawn one by one, the last of them hid the
+     * others - the bottom row (the raw scale's floor and below) never
+     * showed, and near black, where a row is less than 1 DN, most rows
+     * stayed empty.  Any sample shows, at least in the darkest grey. */
+    if (height < WAVEFORM_HEIGHT)
+    {
+        for (int yb = 0; yb < (int) height; yb++)
+        {
+            int y_bmp = y_origin + yb;
+            if (y_bmp >= BMP_H_PLUS) break;
+            int y0 = (yb * WAVEFORM_HEIGHT + height - 1) / height;
+            int y1 = ((yb + 1) * WAVEFORM_HEIGHT + height - 1) / height;
+            int scale = waveform_bg;    /* transparent */
+            for (y = y0; y < y1; y++)
+            {
+                if (y == (WAVEFORM_HEIGHT*1)>>2 || y == (WAVEFORM_HEIGHT*3)>>2)
+                    scale = COLOR_BLUE;
+                else if (y == (WAVEFORM_HEIGHT*2)>>2)
+                    scale = 0xE; // pink
+            }
+            uint8_t * row = bvram + x_origin + y_bmp * pitch;
+            uint32_t pixel = 0;
+            for (i = 0; i < WAVEFORM_WIDTH; i++)
+            {
+                uint32_t count = 0;
+                for (y = y0; y < y1; y++)
+                    count += WAVEFORM_UNSAFE(i, WAVEFORM_HEIGHT - y - 1);
+                if (count)
+                {
+                    /* the old scale for 2 rows (it doubled each one) */
+                    count = (count * 42) >> 6;
+                    count = count > 42 - 5 ? COLOR_RED : 38 + 5 + MAX(count, 1u);
+                }
+                else
+                    count = scale;
+
+                pixel |= (count << ((i & 3)<<3));
+                if ((i & 3) != 3)
+                    continue;
+                *(uint32_t*) ALIGN32(row + i) = pixel;
+                pixel = 0;
+            }
+        }
+        bmp_draw_rect(60, x_origin-1, y_origin-1, WAVEFORM_WIDTH+1, height+1);
+    }
+    else
     // vertical line up to the hist size
     for (int k = 0; k < WAVEFORM_FACTOR; k++)
     {
@@ -1027,6 +1257,13 @@ waveform_draw_image(
         }
         bmp_draw_rect(60, x_origin-1, y_origin-1, WAVEFORM_WIDTH*WAVEFORM_FACTOR+1, height+1);
     }
+    #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+    /* as the histogram: say when it's from the raw stream */
+    if (waveform_is_raw && !PLAY_OR_QR_MODE)
+    {
+        bmp_printf(SHADOW_FONT(FONT_MED), x_origin + 4, y_origin, "RAW");
+    }
+    #endif
 }
 #endif // FEATURE_WAVEFORM
 
@@ -1037,6 +1274,7 @@ static void waveform_init()
 #ifdef FEATURE_WAVEFORM
     if (!waveform)
         waveform = malloc(WAVEFORM_WIDTH * WAVEFORM_HEIGHT);
+    if (!waveform) return;  /* out of memory: no waveform (users check) */
     bzero32(waveform, WAVEFORM_WIDTH * WAVEFORM_HEIGHT);
 #endif
 }
@@ -1794,6 +2032,56 @@ draw_zebra_and_focus( int Z, int F )
          */
 
         int n_total = 0;
+        #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+        /* peaking from the raw stream: the green plane at the read-out's
+         * resolution (~3x the display buffer's), before Canon's sharpening
+         * and noise reduction.  Laplacian of the same-colour greens 2 px
+         * apart, on a square-root scale (raw_sqrt8_table: about the same
+         * noise in shadows and highlights).  The adaptive threshold below
+         * works as for YUV; Filter bias is a YUV option. */
+        uint8_t* lut = 0;
+        if (lv && focus_peaking_raw && can_use_raw_overlays() && raw_update_params())
+        {
+            lut = raw_sqrt8_table();
+        }
+        if (lut)
+        {
+            n_total = ((yEnd - yStart) * (xEnd - xStart)) / 6;
+            int rx1, ry1, rx2, ry2;
+            raw_get_overlay_area(&rx1, &ry1, &rx2, &ry2);
+            rx1 += 2; ry1 += 2; rx2 -= 2; ry2 -= 2;
+            for (int y = yStart; y < yEnd; y += 3)
+            {
+                int ry = BM2RAW_Y(y) & ~1;          /* an R G row (RGGB): greens at odd columns */
+                if (ry < ry1 || ry > ry2) continue;
+
+                for (int x = xStart; x < xEnd; x += 2)
+                {
+                    int rx = BM2RAW_X(x) | 1;
+                    if (rx < rx1 || rx > rx2) continue;
+
+                    int c = lut[raw_get_pixel(rx, ry) & 0x3FFF];
+                    int e = 4 * c
+                        - lut[raw_get_pixel(rx - 2, ry) & 0x3FFF]
+                        - lut[raw_get_pixel(rx + 2, ry) & 0x3FFF]
+                        - lut[raw_get_pixel(rx, ry - 2) & 0x3FFF]
+                        - lut[raw_get_pixel(rx, ry + 2) & 0x3FFF];
+                    /* x4: raw has no tone curve or sharpening, its edges are
+                     * several times weaker than the YUV picture's (nothing
+                     * reached the threshold floor of 15 on the camera) */
+                    e = ABS(e) << 2;
+
+                    if (unlikely(e >= thr))
+                    {
+                        n_over++;
+                        if (unlikely(dirty_pixels_num >= MAX_DIRTY_PIXELS)) break; // threshold too low, abort
+                        focus_found_pixel(x, y, e, thr, bvram);
+                    }
+                }
+            }
+        }
+        else
+        #endif
         if (lv) // fast, realtime
         {
             n_total = ((yEnd - yStart) * (xEnd - xStart)) / 6;
@@ -1974,7 +2262,7 @@ static MENU_UPDATE_FUNC(zebra_param_not_used_for_raw)
 {
     #ifdef FEATURE_RAW_ZEBRAS
     if (raw_zebra_enable && can_use_raw_overlays_menu())
-        MENU_SET_WARNING(RAW_ZEBRA_ENABLE ? MENU_WARN_NOT_WORKING : MENU_WARN_ADVICE, "Not used for RAW zebras.");
+        MENU_SET_WARNING(RAW_ZEBRA_ENABLE ? MENU_WARN_NOT_WORKING : MENU_WARN_ADVICE, "Not used for RAW zebras (see Raw zebra over/underexposure).");
     #endif
 }
 
@@ -2761,6 +3049,14 @@ struct menu_entry zebra_menus[] = {
                 .help = "RAW zebra underexposure threshold",
                 .help2 = "(in EVs above the noise floor)"
             },
+            {
+                .name = "Raw zebra overexposure",
+                .priv = &zebra_raw_overexposure,
+                .max = 5,
+                .choices = (const char *[]) {"OFF", "Clipped", "-1/3 EV", "-2/3 EV", "-1 EV", "-2 EV"},
+                .help = "RAW zebra overexposure threshold",
+                .help2 = "(clipped = the white level; or EVs below it)"
+            },
             #endif
             MENU_EOL
         },
@@ -2783,6 +3079,16 @@ struct menu_entry zebra_menus[] = {
         .submenu_width = 650,
         .depends_on = DEP_GLOBAL_DRAW,
         .children =  (struct menu_entry[]) {
+            #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+            {
+                .name = "Peaking source",
+                .priv = &focus_peaking_raw,
+                .max = 1,
+                .choices = CHOICES("YUV (display)", "RAW"),
+                .help = "RAW: the read-out's green photosites (~3x the display's detail), before Canon's",
+                .help2 = "sharpening. YUV: Canon's display picture. Filter bias applies to YUV only.",
+            },
+            #endif
             {
                 .name = "Filter bias", 
                 .priv = &focus_peaking_filter_edges,
@@ -2831,12 +3137,14 @@ struct menu_entry zebra_menus[] = {
                 .help = "Focus peaking color (fixed or color coding).",
                 .icon_type = IT_DICE,
             },
+            #ifdef FEATURE_LV_SATURATION    /* done by the LV saturation code (tweaks.c) */
             {
                 .name = "Grayscale image", 
                 .priv = &focus_peaking_grayscale,
                 .max = 1,
                 .help = "Display LiveView image in grayscale.",
             },
+            #endif
             MENU_EOL
         },
     },
@@ -2994,9 +3302,16 @@ struct menu_entry zebra_menus[] = {
             {
                 .name = "Palette      ",
                 .priv = &falsecolor_palette,
+                #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+                .max = 6,
+                .choices = CHOICES("Marshall", "SmallHD", "50-55%", "67-72%", "Banding detection", "GreenScreen", "RAW exposure"),
+                .help2 = "RAW exposure: from the raw stream. Red clipped, yellow < 1/2 EV from clipping,\n"
+                         "light blue < 1 EV above the noise floor, magenta below it. Others: from YUV.",
+                #else
                 .max = 5,
-                .icon_type = IT_DICE,
                 .choices = CHOICES("Marshall", "SmallHD", "50-55%", "67-72%", "Banding detection", "GreenScreen"),
+                #endif
+                .icon_type = IT_DICE,
                 .update = falsecolor_display_palette,
                 .help = "False color palettes for exposure, banding, green screen...",
             },
@@ -3074,6 +3389,16 @@ struct menu_entry zebra_menus[] = {
         .help = "Exposure aid: useful for checking overall brightness.",
         .depends_on = DEP_GLOBAL_DRAW | DEP_EXPSIM,
         .children =  (struct menu_entry[]) {
+            #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+            {
+                .name = "Waveform source",
+                .priv = &waveform_raw,
+                .max = 1,
+                .choices = CHOICES("YUV (developed)", "RAW"),
+                .help = "RAW: from the raw stream, each sample's brightest channel, 12 EV below clipping;",
+                .help2 = "scale lines at -3, -6, -9 EV. YUV: Canon's developed picture (luma).",
+            },
+            #endif
             {
                 .name = "Waveform Size",
                 .priv = &waveform_size, 
@@ -3322,6 +3647,330 @@ void digic_zoom_overlay_step(int force_off)
 #endif
 }
 
+#ifdef CONFIG_RAW_MAGIC_ZOOM
+/* Magic Zoom from the raw stream, in greys in ML's overlay.  DIGIC 8:
+ * Canon's HD buffer, which the YUV Magic Zoom copies from, isn't known.
+ * The box shows the read-out around the focus box at 1, 2 or 3 screen
+ * pixels per raw pixel (1080p is read 3x3 binned: 1:1 is ~3.2x the
+ * LiveView picture).  Brightness from the green photosites, interpolated
+ * at the red / blue ones (no colour, no Bayer pattern), on a square-root
+ * scale (raw_sqrt8_table) in 42 greys (COLOR_GRAY, palette 38..79).
+ * Raw rows are copied from the uncached alias: the box covers few cache
+ * lines, which could otherwise keep showing an old frame. */
+#define MZ_RAW_MAX_W 360                /* raw columns shown, at most */
+#define MZ_RAW_ROW_BYTES 1024           /* (360 + 2) px at 16 bit + 4 */
+
+/* raw row y, columns x0..x1, copied (with the bytes their decoding reads)
+ * from the uncached buffer into tmp; returns the row base to pass to
+ * raw_layout_get */
+static const uint8_t* mz_raw_row(const uint8_t* ubuf, int y, int x0, int x1, int bpp, uint8_t* tmp)
+{
+    const uint8_t* row = ubuf + y * raw_info.pitch;
+    int b0 = ((x0 * bpp) >> 3) & ~3;
+    int b1 = ((x1 * bpp) >> 3) + 4;     /* x1's 3 bytes (LSB) / 16-bit word pair (ML) */
+    memcpy(tmp, row + b0, b1 - b0);
+    return tmp - b0;
+}
+
+/* fill / outline in both the overlay and its mirror (so ML's overlay code
+ * treats them as its own) */
+static void mz_fill2(uint8_t* bvram, int x, int y, int w, int h, int c)
+{
+    for (int j = y; j < y + h; j++)
+    {
+        memset(bvram + BM(x, j), c, w);
+        memset(bvram_mirror + BM(x, j), c, w);
+    }
+}
+
+static void mz_rect2(uint8_t* bvram, int x, int y, int w, int h, int c)
+{
+    mz_fill2(bvram, x, y, w, 1, c);
+    mz_fill2(bvram, x, y + h - 1, w, 1, c);
+    mz_fill2(bvram, x, y, 1, h, c);
+    mz_fill2(bvram, x + w - 1, y, 1, h, c);
+}
+
+#ifdef CONFIG_DEV_YUV_MAGIC_ZOOM
+/* Magic Zoom in colour from Canon's developed picture: MvDevelopDs's
+ * full-size frame (ch 14, dev_yuv.c; 2320 x 1300 in 1080p, ~3.2x the
+ * screen's detail at 1:1), drawn straight into ML's RGBA layer - bmp.c's
+ * refresh leaves that rectangle alone (rgba_hole_*), Canon's picture isn't
+ * touched.  Movie LiveView; 1 if drawn.  Call with BMP_LOCK. */
+extern int m6ii_dev_frame(uint32_t *addr, int *w, int *h, int *tiles_x);
+extern volatile int rgba_hole_x, rgba_hole_y, rgba_hole_w, rgba_hole_h;
+extern uint32_t* bmp_rgba_pixel_ptr(int x, int y);
+
+static void zoom_overlay_yuv_off()
+{
+    rgba_hole_w = 0;
+}
+
+static int draw_zoom_overlay_yuv(int dirty)
+{
+    static int lb_x, lb_y, lb_w, lb_h;      /* box incl. frame drawn last */
+    static int ls_x, ls_y, ls_w, ls_h;      /* source outline drawn last */
+    if (dirty)
+    {
+        lb_w = ls_w = 0;
+    }
+
+    uint32_t buf;
+    int fw, fh, ntx;
+    if (!m6ii_dev_frame(&buf, &fw, &fh, &ntx))
+    {
+        rgba_hole_w = 0;
+        return 0;
+    }
+    uint8_t * const bvram = bmp_vram_real();
+    if (!bvram || !bvram_mirror || !bmp_rgba_pixel_ptr(0, 0)) return 0;
+
+    int W, H;
+    switch (zoom_overlay_size)
+    {
+        case 0:  W = os.x_ex / 5; H = os.y_ex / 4;     break;
+        case 1:  W = os.x_ex / 3; H = os.y_ex * 2 / 5; break;
+        default: W = os.x_ex / 2; H = os.y_ex / 2;     break;
+    }
+    int X = COERCE(zoom_overlay_x + 1, 1, 3);
+    int sw = MIN(W / X, 360), sh = H / X;   /* source pixels shown */
+    W = sw * X;
+    H = sh * X;
+    if (sw > fw || sh > fh) return 0;
+
+    /* the picture on screen: movie LiveView's 16:9 band (rows 38..442) */
+    int top = os.y0 + 38, ph = os.y_ex - 75, pw = os.x_ex;
+
+    int afx, afy;
+    get_afframe_pos(720, 480, &afx, &afy);
+    int scx = N2BM_X(afx), scy = N2BM_Y(afy);
+    int fx0 = COERCE((scx - os.x0) * fw / pw - sw / 2, 0, fw - sw);
+    int fy0 = COERCE((scy - top) * fh / ph - sh / 2, 0, fh - sh);
+
+    int bx0, by0;
+    switch (zoom_overlay_pos)
+    {
+        case 0:  bx0 = scx - W / 2;         by0 = scy - H / 2;         break;
+        case 1:  bx0 = os.x0 + 50;          by0 = os.y0 + 50;          break;
+        case 2:  bx0 = os.x_max - 50 - W;   by0 = os.y0 + 50;          break;
+        case 3:  bx0 = os.x_max - 50 - W;   by0 = os.y_max - 50 - H;   break;
+        default: bx0 = os.x0 + 50;          by0 = os.y_max - 50 - H;   break;
+    }
+    bx0 = COERCE(bx0, os.x0 + 2, os.x_max - 2 - W);
+    by0 = COERCE(by0, os.y0 + 2, os.y_max - 2 - H);
+
+    int sx = 0, sy = 0, sww = 0, shh = 0;
+    if (zoom_overlay_pos)
+    {
+        sx = os.x0 + fx0 * pw / fw;
+        sy = top + fy0 * ph / fh;
+        sww = sw * pw / fw;
+        shh = sh * ph / fh;
+        if (sww < 4 || shh < 4) sww = 0;
+    }
+
+    /* moved: erase the old frame / outline, clear the new box in the
+     * indexed overlay (it shows again when Magic Zoom ends) */
+    if (!lb_w || lb_x != bx0 - 2 || lb_y != by0 - 2 || lb_w != W + 4 || lb_h != H + 4)
+    {
+        if (lb_w) mz_fill2(bvram, lb_x, lb_y, lb_w, lb_h, 0);
+        mz_fill2(bvram, bx0, by0, W, H, 0);
+        rgba_hole_x = bx0; rgba_hole_y = by0; rgba_hole_h = H; rgba_hole_w = W;
+        lb_x = bx0 - 2; lb_y = by0 - 2; lb_w = W + 4; lb_h = H + 4;
+    }
+    if (ls_w && (ls_x != sx || ls_y != sy || ls_w != sww || ls_h != shh))
+    {
+        mz_rect2(bvram, ls_x, ls_y, ls_w, ls_h, 0);
+        ls_w = 0;
+    }
+
+    uint32_t line[360];
+    for (int j = 0; j < sh; j++)
+    {
+        int yy = fy0 + j;
+        int ty = yy >> 5;
+        const uint8_t* rowbase = (const uint8_t*) buf + (yy & 31) * 256;
+        for (int i = 0; i < sw; i++)
+        {
+            int xx = fx0 + i;
+            int tx = xx >> 7;
+            int tile = ty * ntx + (tx ^ ((ty & 1) << 1));
+            uint32_t uyvy = *(const volatile uint32_t*)(rowbase + tile * 8192 + ((xx & 127) & ~1) * 2);
+            int Y = (xx & 1) ? (uyvy >> 24) : ((uyvy >> 8) & 0xFF);
+            int U = (int8_t)(uyvy & 0xFF);
+            int V = (int8_t)((uyvy >> 16) & 0xFF);
+            int R = Y + ((359 * V) >> 8);
+            int G = Y - ((88 * U + 183 * V) >> 8);
+            int B = Y + ((454 * U) >> 8);
+            line[i] = 0xFF000000 | (COERCE(R, 0, 255) << 16) | (COERCE(G, 0, 255) << 8) | COERCE(B, 0, 255);
+        }
+        for (int k = 0; k < X; k++)
+        {
+            uint32_t* d = bmp_rgba_pixel_ptr(bx0, by0 + j * X + k);
+            for (int i = 0; i < sw; i++)
+            {
+                for (int m = 0; m < X; m++)
+                {
+                    *d++ = line[i];
+                }
+            }
+        }
+    }
+
+    /* frame: black inside, white outside (indexed overlay, around the hole) */
+    mz_rect2(bvram, bx0 - 2, by0 - 2, W + 4, H + 4, COLOR_WHITE);
+    mz_rect2(bvram, bx0 - 1, by0 - 1, W + 2, H + 2, COLOR_BLACK);
+    if (sww)
+    {
+        mz_rect2(bvram, sx, sy, sww, shh, COLOR_WHITE);
+        ls_x = sx; ls_y = sy; ls_w = sww; ls_h = shh;
+    }
+    return 1;
+}
+#endif
+
+/* call with BMP_LOCK */
+static void draw_zoom_overlay_raw(int dirty)
+{
+    /* what we drew last time (x, y, w, h; w 0 = nothing), to erase it when
+     * the box or the source moves */
+    static int lb_x, lb_y, lb_w, lb_h;
+    static int ls_x, ls_y, ls_w, ls_h;
+    if (dirty)
+    {
+        lb_w = ls_w = 0;                /* the overlay was just cleared */
+    }
+
+    if (!can_use_raw_overlays()) return;
+    if (!raw_update_params()) return;
+    uint8_t* lut = raw_sqrt8_table();
+    if (!lut) return;
+    uint8_t * const bvram = bmp_vram_real();
+    if (!bvram || !bvram_mirror) return;
+    if (!raw_info.buffer) return;
+    const uint8_t* ubuf = UNCACHEABLE(raw_info.buffer);
+    int layout = raw_get_layout();
+    int bpp = raw_info.bits_per_pixel;
+    if (bpp < 10 || bpp > 16) return;
+
+    int ax1, ay1, ax2, ay2;
+    raw_get_overlay_area(&ax1, &ay1, &ax2, &ay2);
+
+    /* box size on screen, as the YUV Magic Zoom's */
+    int W, H;
+    switch (zoom_overlay_size)
+    {
+        case 0:  W = os.x_ex / 5; H = os.y_ex / 4;     break;
+        case 1:  W = os.x_ex / 3; H = os.y_ex * 2 / 5; break;
+        default: W = os.x_ex / 2; H = os.y_ex / 2;     break;
+    }
+    int X = COERCE(zoom_overlay_x + 1, 1, 3);
+    int rw = MIN(W / X, MZ_RAW_MAX_W) & ~1;
+    int rh = H / X;
+    W = rw * X;
+    H = rh * X;
+    if (ax2 - ax1 < rw + 4 || ay2 - ay1 < rh + 4) return;
+
+    /* source: around the focus box (Canon's PROP_LV_AFFRAME; the screen
+     * centre if it hasn't fired) */
+    int afx, afy;
+    get_afframe_pos(720, 480, &afx, &afy);
+    int scx = N2BM_X(afx), scy = N2BM_Y(afy);
+    int rx0 = COERCE(BM2RAW_X(scx) - rw / 2, ax1 + 1, ax2 - 1 - rw);
+    int ry0 = COERCE(BM2RAW_Y(scy) - rh / 2, ay1 + 1, ay2 - 1 - rh);
+
+    /* the box: on the focus box, or in a corner */
+    int bx0, by0;
+    switch (zoom_overlay_pos)
+    {
+        case 0:  bx0 = scx - W / 2;         by0 = scy - H / 2;         break;
+        case 1:  bx0 = os.x0 + 50;          by0 = os.y0 + 50;          break;
+        case 2:  bx0 = os.x_max - 50 - W;   by0 = os.y0 + 50;          break;
+        case 3:  bx0 = os.x_max - 50 - W;   by0 = os.y_max - 50 - H;   break;
+        default: bx0 = os.x0 + 50;          by0 = os.y_max - 50 - H;   break;
+    }
+    bx0 = COERCE(bx0, os.x0 + 2, os.x_max - 2 - W);
+    by0 = COERCE(by0, os.y0 + 2, os.y_max - 2 - H);
+
+    /* the zoomed area on screen, outlined when the box is elsewhere */
+    int sx = 0, sy = 0, sw = 0, sh = 0;
+    if (zoom_overlay_pos)
+    {
+        sx = RAW2BM_X(rx0);
+        sy = RAW2BM_Y(ry0);
+        sw = RAW2BM_X(rx0 + rw) - sx;
+        sh = RAW2BM_Y(ry0 + rh) - sy;
+        if (sw < 4 || sh < 4 || sx < os.x0 || sy < os.y0 || sx + sw > os.x_max || sy + sh > os.y_max)
+        {
+            sw = 0;
+        }
+    }
+
+    /* erase what moved */
+    if (lb_w && (lb_x != bx0 - 2 || lb_y != by0 - 2 || lb_w != W + 4 || lb_h != H + 4))
+    {
+        mz_fill2(bvram, lb_x, lb_y, lb_w, lb_h, 0);
+        lb_w = 0;
+    }
+    if (ls_w && (ls_x != sx || ls_y != sy || ls_w != sw || ls_h != sh))
+    {
+        mz_rect2(bvram, ls_x, ls_y, ls_w, ls_h, 0);
+        ls_w = 0;
+    }
+
+    uint8_t rows[3][MZ_RAW_ROW_BYTES];
+    for (int j = 0; j < rh; j++)
+    {
+        int ry = ry0 + j;
+        const uint8_t* up  = mz_raw_row(ubuf, ry - 1, rx0 - 1, rx0 + rw, bpp, rows[0]);
+        const uint8_t* mid = mz_raw_row(ubuf, ry,     rx0 - 1, rx0 + rw, bpp, rows[1]);
+        const uint8_t* dn  = mz_raw_row(ubuf, ry + 1, rx0 - 1, rx0 + rw, bpp, rows[2]);
+
+        uint8_t* b = bvram + BM(bx0, by0 + j * X);
+        uint8_t* m = bvram_mirror + BM(bx0, by0 + j * X);
+        for (int i = 0; i < rw; i++)
+        {
+            int rx = rx0 + i;
+            int v;
+            if ((rx ^ ry) & 1)
+            {
+                /* green (RGGB from (0,0)) */
+                v = raw_layout_get(mid, layout, bpp, rx);
+            }
+            else
+            {
+                /* red / blue: the four greens around it */
+                v = (raw_layout_get(mid, layout, bpp, rx - 1) +
+                     raw_layout_get(mid, layout, bpp, rx + 1) +
+                     raw_layout_get(up,  layout, bpp, rx) +
+                     raw_layout_get(dn,  layout, bpp, rx)) >> 2;
+            }
+            int c = COLOR_ALMOST_BLACK + ((lut[MIN(v, 16383)] * 42) >> 8);
+            for (int k = 0; k < X; k++)
+            {
+                b[i * X + k] = m[i * X + k] = c;
+            }
+        }
+        for (int k = 1; k < X; k++)
+        {
+            memcpy(b + k * BMPPITCH, b, W);
+            memcpy(m + k * BMPPITCH, m, W);
+        }
+    }
+
+    /* frame: black inside, white outside */
+    mz_rect2(bvram, bx0 - 2, by0 - 2, W + 4, H + 4, COLOR_WHITE);
+    mz_rect2(bvram, bx0 - 1, by0 - 1, W + 2, H + 2, COLOR_BLACK);
+    lb_x = bx0 - 2; lb_y = by0 - 2; lb_w = W + 4; lb_h = H + 4;
+
+    if (sw)
+    {
+        mz_rect2(bvram, sx, sy, sw, sh, COLOR_WHITE);
+        ls_x = sx; ls_y = sy; ls_w = sw; ls_h = sh;
+    }
+}
+#endif
+
 /**
  * Draw Magic Zoom overlay
  */
@@ -3338,6 +3987,26 @@ static void draw_zoom_overlay(int dirty)
     //~ if (get_halfshutter_pressed() && clearscreen != 2) return;
     if (RECORDING_H264_STARTING) return;
     
+    #ifdef CONFIG_DEV_YUV_MAGIC_ZOOM
+    {
+        int done = 0;
+        BMP_LOCK( done = draw_zoom_overlay_yuv(dirty); )
+        if (done)
+        {
+            msleep(20);
+            return;
+        }
+    }
+    #endif
+
+    #ifdef CONFIG_RAW_MAGIC_ZOOM
+    BMP_LOCK( draw_zoom_overlay_raw(dirty); )
+    /* the overlay reaches the screen at up to 20 fps (bmp.c); _lv_vsync
+     * only sleeps 10 ms here */
+    msleep(20);
+    return;
+    #endif
+
     #ifndef CONFIG_LV_FOCUS_INFO
     zoom_overlay_split = 0; // 50D doesn't report focus
     #endif
@@ -3737,6 +4406,21 @@ int should_draw_bottom_graphs()
     return 0;
 }
 
+/* graphs drawn from the bottom of the screen: in LiveView keep them above
+ * ML's bottom bar when that's in the lower half (M6II: they overlapped it) */
+static int graph_y(int y, int h)
+{
+    if (lv && !gui_menu_shown())
+    {
+        int b = get_ml_bottombar_pos();
+        if (b > os.y0 + os.y_ex / 2 && y + h + 2 > b)
+        {
+            y = b - h - 4;
+        }
+    }
+    return y;
+}
+
 void draw_histogram_and_waveform(int allow_play)
 {
 
@@ -3781,7 +4465,7 @@ void draw_histogram_and_waveform(int allow_play)
         else if (console_visible)
             BMP_LOCK( hist_draw_image( os.x_max - HIST_WIDTH - 5, os.y0 + 70); )
         else if (screen_layout == SCREENLAYOUT_3_2)
-            BMP_LOCK( hist_draw_image( os.x_max - HIST_WIDTH - 2,  os.y_max - (lv ? os.off_169 + 10 : 0) - hist_height - 1); )
+            BMP_LOCK( hist_draw_image( os.x_max - HIST_WIDTH - 2,  graph_y(os.y_max - (lv ? os.off_169 + 10 : 0) - hist_height - 1, hist_height)); )
         else
             BMP_LOCK( hist_draw_image( os.x_max - HIST_WIDTH - 5, os.y0 + 100); )
     }
@@ -3805,17 +4489,22 @@ void draw_histogram_and_waveform(int allow_play)
         else if (screen_layout == SCREENLAYOUT_3_2 && !WAVEFORM_FULLSCREEN)
         {
             if (WAVEFORM_FACTOR == 1)
-                BMP_LOCK( waveform_draw_image( os.x0 + 4, os.y_max - (lv ? os.off_169 : 0) - (gui_menu_shown() ? 25 : 0) - 54, 54); )
+                BMP_LOCK( waveform_draw_image( os.x0 + 4, graph_y(os.y_max - (lv ? os.off_169 : 0) - (gui_menu_shown() ? 25 : 0) - 54, 54), 54); )
             else
                 BMP_LOCK( waveform_draw_image( os.x_max - WAVEFORM_WIDTH*WAVEFORM_FACTOR - 4, os.y0 + 100, WAVEFORM_HEIGHT*WAVEFORM_FACTOR ); );
         }
         else
-            BMP_LOCK( waveform_draw_image( os.x_max - WAVEFORM_WIDTH*WAVEFORM_FACTOR - (WAVEFORM_FULLSCREEN ? 0 : 4), os.y_max - WAVEFORM_HEIGHT*WAVEFORM_FACTOR - WAVEFORM_OFFSET, WAVEFORM_HEIGHT*WAVEFORM_FACTOR ); )
+            BMP_LOCK( waveform_draw_image( os.x_max - WAVEFORM_WIDTH*WAVEFORM_FACTOR - (WAVEFORM_FULLSCREEN ? 0 : 4), WAVEFORM_FULLSCREEN ? os.y_max - WAVEFORM_HEIGHT*WAVEFORM_FACTOR - WAVEFORM_OFFSET : graph_y(os.y_max - WAVEFORM_HEIGHT*WAVEFORM_FACTOR - WAVEFORM_OFFSET, WAVEFORM_HEIGHT*WAVEFORM_FACTOR), WAVEFORM_HEIGHT*WAVEFORM_FACTOR ); )
     }
 #endif
 
 #ifdef FEATURE_VECTORSCOPE
     vectorscope_redraw();
+#endif
+
+#ifdef FEATURE_VRAM_RGBA
+    /* drawn straight into ML's indexed buffer: have it converted (bmp.c) */
+    ml_refresh_display_needed = 1;
 #endif
 }
 
@@ -4062,6 +4751,37 @@ void update_lv_fps() // to be called every 10 seconds
 }
 #endif
 
+#ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+/* an overlay that reads the raw stream is on (each falls back to YUV
+ * where raw isn't there) */
+static int raw_overlays_wanted()
+{
+    #ifdef FEATURE_RAW_ZEBRAS
+    if (zebra_draw && raw_zebra_enable == 1) return 1;
+    #endif
+    #ifdef FEATURE_RAW_HISTOGRAM
+    if (hist_draw && RAW_HISTOGRAM_ENABLED) return 1;
+    #endif
+    #ifdef FEATURE_RAW_SPOTMETER
+    if (spotmeter_draw && spotmeter_formula == 3) return 1;
+    #endif
+    #ifdef FEATURE_WAVEFORM
+    if (waveform_draw && waveform_raw) return 1;
+    #endif
+    #ifdef FEATURE_FALSE_COLOR
+    if (falsecolor_draw && falsecolor_palette == 6) return 1;
+    #endif
+    #ifdef FEATURE_FOCUS_PEAK
+    if (focus_peaking && focus_peaking_raw) return 1;
+    #endif
+    #if defined(FEATURE_MAGIC_ZOOM) && defined(CONFIG_RAW_MAGIC_ZOOM) && !defined(CONFIG_DEV_YUV_MAGIC_ZOOM)
+    /* ready when it's triggered */
+    if (zoom_overlay_enabled) return 1;
+    #endif
+    return 0;
+}
+#endif
+
 // Items which need a high FPS
 // Magic Zoom, Focus Peaking, zebra*, spotmeter*, false color*
 // * = not really high FPS, but still fluent
@@ -4151,6 +4871,29 @@ livev_hipriority_task( void* unused )
             if (spotmeter_draw && spotmeter_formula == 3) raw_needed = 1;   /* spotmeter, units: raw */
         }
 
+        #ifdef CONFIG_RAW_LV_OVERLAYS_IN_MOVIE
+        /* raw LiveView only reads a buffer Canon writes anyway (DIGIC 8:
+         * Mem1, the sensor head): the measuring overlays take it in movie
+         * mode too, without RAW video being on */
+        if (is_movie_mode() && lv_dispsize == 1 && raw_overlays_wanted())
+        {
+            raw_needed = 1;
+        }
+        #endif
+
+        #ifdef CONFIG_RAW_MAGIC_ZOOM
+        /* Magic Zoom draws from the raw stream: while it's shown, photo
+         * mode too (there lv_save_raw turns Mem1 on) */
+        if (lv_dispsize == 1 && should_draw_zoom_overlay()
+            #ifdef CONFIG_DEV_YUV_MAGIC_ZOOM
+            && !is_movie_mode()         /* movie: from Canon's developed frame */
+            #endif
+            )
+        {
+            raw_needed = 1;
+        }
+        #endif
+
         if (!raw_flag && raw_needed)
         {
             /* do we need any raw overlays? enable LV raw mode if we don't already have it */
@@ -4185,6 +4928,9 @@ livev_hipriority_task( void* unused )
         else
         #endif
         {
+            #ifdef CONFIG_DEV_YUV_MAGIC_ZOOM
+            zoom_overlay_yuv_off();     /* the RGBA box goes with the next refresh */
+            #endif
             if (!zoom_overlay_dirty) { redraw(); msleep(700); } // redraw cropmarks after MZ is turned off
             zoom_overlay_dirty = 1;
 
@@ -4225,6 +4971,20 @@ livev_hipriority_task( void* unused )
         #ifdef CONFIG_ELECTRONIC_LEVEL
         if (electronic_level && k % 2)
             BMP_LOCK( if (lv) show_electronic_level(); )
+        #endif
+
+        #ifdef FEATURE_VRAM_RGBA
+        /* these draw straight into ML's indexed overlay buffer: have it
+         * converted to the RGBA layer (bmp.c, up to 20 fps), else they show
+         * only when some text redraw happens to request it */
+        if (lv && (zebra_draw || focus_peaking || falsecolor_draw || mz
+            #ifdef CONFIG_ELECTRONIC_LEVEL
+            || electronic_level
+            #endif
+            ))
+        {
+            ml_refresh_display_needed = 1;
+        }
         #endif
 
         #ifdef FEATURE_REC_NOTIFY

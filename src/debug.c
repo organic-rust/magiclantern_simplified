@@ -2026,6 +2026,11 @@ void EngDrvOut(uint32_t reg, uint32_t value)
     // the device is missing (probably?).
 
     // Most likely, all D678X cams don't want this read.
+#elif defined(CONFIG_M6II)
+    // M6II: _EngDrvOut is a no-op (function_overrides.c, no D8 one known),
+    // and 0xC0400008 is a DIGIC 4/5 clock register: don't read it (DIGIC 4/5
+    // overlay code - zebra / Magic Zoom registers - still calls this)
+    return;
 #else // Digic 45 (3?)
     if (!(MEM(0xC0400008) & 0x2)) return; // this routine requires LCLK enabled
 #endif
@@ -2034,6 +2039,10 @@ void EngDrvOut(uint32_t reg, uint32_t value)
 
 void engio_write(uint32_t* reg_list)
 {
+#ifdef CONFIG_M6II
+    // as EngDrvOut: _engio_write is a no-op, don't read 0xC0400008
+    return;
+#endif
     if (!(MEM(0xC0400008) & 0x2)) return; // this routine requires LCLK enabled
     _engio_write(reg_list);
 }
