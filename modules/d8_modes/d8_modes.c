@@ -1325,7 +1325,7 @@ static int tl_tables = 0, tl_vsync_printed = 0;
 
 /* the console keeps only its last lines: also into a buffer, read over
  * USB as PTP mailbox slot 4 "d8_modes" */
-static char tl_buf[1024];
+static char tl_buf[4096];
 static volatile uint32_t tl_len = 0;
 
 extern WEAK_FUNC(ret_0) void ptp_mailbox_set(int slot, const char *name, void *ptr, volatile uint32_t *len);
@@ -1431,6 +1431,16 @@ static volatile int lvg_sv_in = 0;      /* last LiveView-stage call: Canon's Sv 
 static volatile int lvg_sv_out = 0;     /* and what they got */
 static volatile int lvg_calls = 0;
 
+/* gain log (LiveView ISO menu, 10 s): Canon's Sv as each kind of caller
+ * sees it, on change, so a flip of the picture can be matched against
+ * Canon's fine gain and the sensor's (Mem1) value; installs the thunk
+ * swap with pass-through while it runs if 'Canon's' is chosen */
+#define LVG_LOG_N 600
+static struct { uint32_t ms, lr; uint16_t sv, out; } lvg_log[LVG_LOG_N];
+static volatile int lvg_log_n = 0, lvg_logging = 0;
+static uint32_t lvg_log_lr[16];
+static int lvg_log_last[16];
+
 static int lvg_sv(int x)
 {
     /* FUN_e0601658: round to nearest, halves away from 0 */
@@ -1438,30 +1448,63 @@ static int lvg_sv(int x)
     uint32_t lr = (uint32_t) __builtin_return_address(0);
     int lv_stage = (lr >= 0x022867E4 && lr < 0x02287370) ||   /* LvGainDependant */
                    (lr >= 0x022EE71C && lr < 0x022EF9F8);     /* SAP drivers */
-    if (!lv_stage)
-    {
-        return sv;
-    }
     int out = sv;
-    int d = sv - 0x1E0;
-    if (d > 0)
+    /* LVGAIN_DEP_GetVOffsetPrm (FUN_02286efa) compares the gain's stop with
+     * a constant ISO 12800 (0x2400) every frame: a reference, not the gain,
+     * so it stays (at exactly 12800 the gain does too) */
+    if (x == 0x2400)
     {
-        int stop = d / 0x60, rem = d % 0x60;
-        if (rem >= (sv < 0x480 ? 0x3C : 0x20))
-        {
-            stop++;
-        }
-        out = 0x1E0 + MIN(stop, 6) * 0x60;
+        lv_stage = 0;
     }
-    lvg_sv_in = sv;
-    lvg_sv_out = out;
-    lvg_calls++;
+    if (lv_stage && lvg_on == 1)
+    {
+        /* the analog stop: in auto ISO Canon's AE meters this picture
+         * and hunts across the rounding point (LVGAIN.TXT, 2026-12-05) */
+        int d = sv - 0x1E0;
+        if (d > 0)
+        {
+            int stop = d / 0x60, rem = d % 0x60;
+            if (rem >= (sv < 0x480 ? 0x3C : 0x20))
+            {
+                stop++;
+            }
+            out = 0x1E0 + MIN(stop, 6) * 0x60;
+        }
+    }
+    else if (lv_stage && lvg_on == 2)
+    {
+        /* only the digital gain above the analog cap (6400) */
+        out = MIN(sv, 0x420);
+    }
+    if (lv_stage && lvg_on)
+    {
+        lvg_sv_in = sv;
+        lvg_sv_out = out;
+        lvg_calls++;
+    }
+    if (lvg_logging)
+    {
+        /* on change, per calling address */
+        int k = 0;
+        while (k < 16 && lvg_log_lr[k] && lvg_log_lr[k] != lr) k++;
+        int n = lvg_log_n;
+        if (k < 16 && (lvg_log_lr[k] != lr || lvg_log_last[k] != sv) && n < LVG_LOG_N)
+        {
+            lvg_log_lr[k] = lr;
+            lvg_log_last[k] = sv;
+            lvg_log[n].ms = get_ms_clock();
+            lvg_log[n].lr = lr;
+            lvg_log[n].sv = sv;
+            lvg_log[n].out = out;
+            lvg_log_n = n + 1;
+        }
+    }
     return out;
 }
 
 static void lvg_step(void)
 {
-    int want = lvg_on && !lvg_failed;
+    int want = (lvg_on || lvg_logging) && !lvg_failed;
     if (want == lvg_hooked)
     {
         return;
@@ -1496,7 +1539,7 @@ static MENU_UPDATE_FUNC(lvg_update)
     }
     else if (lvg_on && lvg_calls)
     {
-        MENU_SET_WARNING(MENU_WARN_INFO, "Canon's gain ISO %d -> LiveView ISO %d (analog).", lvg_iso(lvg_sv_in), lvg_iso(lvg_sv_out));
+        MENU_SET_WARNING(MENU_WARN_INFO, "Canon's gain ISO %d -> LiveView ISO %d.", lvg_iso(lvg_sv_in), lvg_iso(lvg_sv_out));
     }
     else if (lvg_on)
     {
@@ -2748,6 +2791,15 @@ PROP_HANDLER(PROP_VIDEO_MODE)
     }
     memcpy(canon_movie_param, buf, len);
     canon_movie_param_ok = 1;
+    {
+        /* every value Canon reports (a request it refused comes back as
+         * the old one: 59.94 stayed 29.97, 2026-12-06) */
+        const uint32_t *v = canon_movie_param;
+        char msg[160];
+        snprintf(msg, sizeof(msg), "PROP_VIDEO_MODE %x %x %x %x %x %x %x %x %x %x (GUI mode %x)",
+                 v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], D8_GUI_MODE);
+        tl(msg);
+    }
     int size = canon_movie_param[1];
     int differs = (vid_mode == VID_2X2 && size == CANON_SIZE_FHD) || (vid_mode != VID_2X2 && size == CANON_SIZE_4K);
     int gui = D8_GUI_MODE;
@@ -2831,6 +2883,14 @@ static const char *vid_cant_apply(void)
     {
         return "Not while recording.";
     }
+    /* the core's boot read-out (full 3:2), not wanted, goes at the next
+     * LiveView stop.  A rate / size change restarts LiveView without one
+     * the core sees: Canon started 29.97 on the 3:2 tables and the camera
+     * froze (2026-12-06).  Applied by d8_task once it is gone. */
+    if (boot_unclaimed && m6ii_full32_patched())
+    {
+        return "Open and close Canon's menu once first: the boot read-out (3:2) goes at that LiveView stop.";
+    }
     if (vid_mode == VID_2X2 && VID_CANON_PAL && canon_movie_param[2] > 3000)
     {
         return "Canon's 4K has no 50 fps: choose 25 fps in Canon's menu first.";
@@ -2881,6 +2941,11 @@ static void vid_request(void)
 {
     if (vid_pending_n)
     {
+        const uint32_t *v = vid_pending;
+        char msg[160];
+        snprintf(msg, sizeof(msg), "PROP_VIDEO_MODE request %x %x %x %x %x %x %x %x %x %x",
+                 v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+        tl(msg);
         prop_request_change(PROP_VIDEO_MODE, vid_pending, vid_pending_n);
         vid_pending_n = 0;
     }
@@ -3067,6 +3132,12 @@ static MENU_UPDATE_FUNC(vid_rate_update)
         return;
     }
     rate_view = *rate_current();
+    const char *why = vid_boot_apply ? vid_cant_apply() : NULL;
+    if (why)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Not applied yet. %s", why);
+        return;
+    }
     if (VID_CANON_PAL)
     {
         MENU_SET_VALUE("%d.%02d (Canon's)", canon_movie_param[2] / 100, canon_movie_param[2] % 100);
@@ -3102,6 +3173,10 @@ static MENU_UPDATE_FUNC(ro_update)
     if (ro == RO_239 && !RO_239_READOUT)
     {
         MENU_SET_WARNING(MENU_WARN_INFO, "2.39:1 is cut from Canon's 16:9 read-out for now (a shorter one hangs).");
+    }
+    else if (ro != RO_32 && boot_unclaimed && m6ii_full32_patched())
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Still 3:2 from boot (the card was read too late): open and close Canon's menu.");
     }
     else if (ro == RO_169)
     {
@@ -3363,16 +3438,61 @@ static struct menu_entry d8_menu[] =
     },
 };
 
+static void lvg_log_task(void *unused)
+{
+    for (int i = 0; i < 100 && gui_menu_shown(); i++) msleep(100);
+    for (int i = 0; i < 16; i++) lvg_log_lr[i] = 0;
+    lvg_log_n = 0;
+    lvg_logging = 1;                    /* d8_task installs the swap within 0.5 s */
+    msleep(1000);
+    int on = lvg_on;
+    uint32_t t0 = get_ms_clock();
+    NotifyBox(2000, "Logging LiveView gain, 10 s");
+    msleep(10000);
+    lvg_logging = 0;
+    int n = lvg_log_n;
+    char *txt = malloc(n * 40 + 256);
+    if (!txt) return;
+    static const char *modes[3] = { "Canon's", "Analog only", "No gain over 6400" };
+    int len = snprintf(txt, 256, "LiveView gain log, LiveView ISO = %s, hooked %d, %d entries\r\n"
+                       "ms caller sv iso out\r\n", modes[on % 3], lvg_hooked, n);
+    for (int i = 0; i < n; i++)
+        len += snprintf(txt + len, 40, "%d %x %x %d %x\r\n", (int)(lvg_log[i].ms - t0),
+                        lvg_log[i].lr, lvg_log[i].sv, lvg_iso(lvg_log[i].sv), lvg_log[i].out);
+    FILE *f = FIO_CreateFile("ML/LOGS/LVGAIN.TXT");
+    if (f)
+    {
+        FIO_WriteFile(f, txt, len);
+        FIO_CloseFile(f);
+    }
+    free(txt);
+    NotifyBox(4000, "LiveView gain: %d changes, ML/LOGS/LVGAIN.TXT", n);
+}
+
+static MENU_SELECT_FUNC(lvg_log_select)
+{
+    if (!lvg_logging) task_create("lvg_log", 0x1e, 0x1000, lvg_log_task, 0);
+}
+
 /* its own Movie item: one setting for every mode */
 static struct menu_entry lvg_menu[] = {
     {
         .name       = "LiveView ISO",
         .priv       = &lvg_on,
-        .max        = 1,
-        .choices    = CHOICES("Canon's", "Analog only"),
+        .max        = 2,
+        .choices    = CHOICES("Canon's", "Analog only", "No gain over 6400"),
         .update     = lvg_update,
-        .help       = "Analog only: LiveView without Canon's digital ISO gain - the brightness the raw records.",
-        .help2      = "Steps in whole stops in auto ISO, no brighter than 6400. Darkens Canon's own H.264 too.",
+        .help       = "Remove Canon's digital ISO gain from LiveView: the brightness the raw records.",
+        .help2      = "Analog only: auto ISO hunts (AE meters it). Over 6400: only above the analog cap.",
+        .children   = (struct menu_entry[]) {
+            {
+                .name   = "Log LiveView gain",
+                .select = lvg_log_select,
+                .help   = "10 s of Canon's gain as LiveView, Mem1 and AE see it, after the menu",
+                .help2  = "closes, to ML/LOGS/LVGAIN.TXT.",
+            },
+            MENU_EOL,
+        },
     },
 };
 
