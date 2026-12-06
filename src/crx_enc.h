@@ -54,4 +54,12 @@ int crx_dec_frame(void *sample, int size, void *out, int width, int height, int 
 /* playback finished: hand the decoder slot back to Canon */
 void crx_dec_done(void);
 
+/* the last crx_dec_frame's subband alignment time, microseconds */
+int crx_dec_last_pad_us(void);
+int crx_dec_prepad(void *sample, int size);
+int crx_dec_header_len(const void *sample, int size);
+int crx_dec_pad_dma(const void *src, int size, void *dst);
+int crx_dec_load_padded(void *sample, int hdr_bytes, int size,
+                        int (*load)(void *ctx, void *dst, int src_off, int len), void *ctx);
+
 #endif

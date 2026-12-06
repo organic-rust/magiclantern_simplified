@@ -674,7 +674,17 @@ static void move_up(uint8_t *dst, const uint8_t *src, int len)
         for (int i = len / 4 - 1; i >= 0; i--) d[i] = v[i];
         return;
     }
-    for (int i = len - 1; i >= 0; i--) dst[i] = src[i];
+    /* unaligned (the usual case: subband lengths are arbitrary): block
+     * copies through a bounce buffer, last block first (dst > src, the
+     * ranges overlap); a byte loop took 30-80 ms per lossless frame */
+    uint8_t bounce[1024];
+    while (len > 0)
+    {
+        int n = MIN(len, (int) sizeof(bounce));
+        len -= n;
+        memcpy(bounce, src + len, n);
+        memcpy(dst + len, bounce, n);
+    }
 }
 
 /* The decoder fetches each subband by DMA from an aligned address (DMLOG22:
@@ -727,20 +737,27 @@ static int crx_dec_parse(const uint8_t *s, int size, int *levels, uint8_t **sub,
  * (ff02) and tile (ff01) sizes to match.  In place, last subband first;
  * needs (n - 1) * (CRX_DEC_ALIGN - 1) bytes after the sample.  Returns the
  * new size, or -1 if the sizes don't fit. */
-static int crx_dec_plane_len[4];     /* as recorded, before padding */
+static int crx_dec_plane_len[4];     /* as recorded, before padding (pre-padding callers) */
 
-static int crx_dec_pad_subbands(uint8_t *s, int size, int hdr, int n, uint8_t **sub, const int *plane_of)
+typedef int (*crx_dec_load_fn)(void *ctx, void *dst, int src_off, int len);
+static crx_dec_load_fn crx_dec_loader;      /* set: load subbands to place, don't move */
+static void *crx_dec_loader_ctx;
+
+/* plane_len: the planes' sizes as recorded (before padding), for the log;
+ * the caller's own - lv_play pads the next frame on cpu 1 while this one
+ * decodes, and a shared array logged that frame's sizes */
+static int crx_dec_pad_subbands(uint8_t *s, int size, int hdr, int n, uint8_t **sub, const int *plane_of, int *plane_len)
 {
     int old_off[CRX_DEC_MAX_SUBBANDS], new_off[CRX_DEC_MAX_SUBBANDS], len[CRX_DEC_MAX_SUBBANDS], pad[CRX_DEC_MAX_SUBBANDS];
     int o = hdr, d = hdr;
     for (int p = 0; p < 4; p++)
     {
-        crx_dec_plane_len[p] = 0;
+        plane_len[p] = 0;
     }
     for (int i = 0; i < n; i++)
     {
         len[i] = get_be32(sub[i] + 4);
-        crx_dec_plane_len[plane_of[i]] += len[i] - (get_be32(sub[i] + 8) & 0x7FF);
+        plane_len[plane_of[i]] += len[i] - (get_be32(sub[i] + 8) & 0x7FF);
         old_off[i] = o; new_off[i] = d;
         pad[i] = (i < n - 1) ? (-(d - hdr + len[i])) & (CRX_DEC_ALIGN - 1) : 0;
         if ((get_be32(sub[i] + 8) & 0x7FF) + pad[i] > 0x7FF)
@@ -753,7 +770,18 @@ static int crx_dec_pad_subbands(uint8_t *s, int size, int hdr, int n, uint8_t **
     {
         return -1;
     }
-    for (int i = n - 1; i >= 1; i--)
+    if (crx_dec_loader)
+    {
+        /* subbands straight from the source to their padded places */
+        for (int i = 0; i < n; i++)
+        {
+            if (crx_dec_loader(crx_dec_loader_ctx, s + new_off[i], old_off[i], len[i]) != len[i])
+            {
+                return -3;
+            }
+        }
+    }
+    for (int i = n - 1; i >= 1 && !crx_dec_loader; i--)
     {
         if (new_off[i] != old_off[i])
         {
@@ -781,6 +809,96 @@ static int crx_dec_pad_subbands(uint8_t *s, int size, int hdr, int n, uint8_t **
     return d;
 }
 
+/* the last frame's subband alignment time (mlv_play's timing display) */
+static int crx_dec_pad_us = 0;
+int crx_dec_last_pad_us(void) { return crx_dec_pad_us; }
+
+/* Pad a sample's subbands in place ahead of crx_dec_frame, e.g. on a cached
+ * view of the buffer (the caller cleans it): crx_dec_frame then finds them
+ * aligned and moves nothing.  Same layout rules as there (sample + header
+ * 128-aligned, (subbands - 1) * 127 bytes spare after it).  Returns the
+ * padded size, or < 0. */
+/* the sample's header length (lossless 0x70, C-RAW 0x220), or < 0 */
+int crx_dec_header_len(const void *sample, int size)
+{
+    uint8_t *sub[CRX_DEC_MAX_SUBBANDS];
+    int plane_of[CRX_DEC_MAX_SUBBANDS];
+    int levels;
+    return crx_dec_parse(sample, size, &levels, sub, plane_of);
+}
+
+int crx_dec_prepad(void *sample, int size)
+{
+    uint8_t *sub[CRX_DEC_MAX_SUBBANDS];
+    int plane_of[CRX_DEC_MAX_SUBBANDS];
+    int levels;
+    int hdr = crx_dec_parse(sample, size, &levels, sub, plane_of);
+    if (hdr < 0 || size <= hdr)
+    {
+        return -2;
+    }
+    return crx_dec_pad_subbands(sample, size, hdr, 4 * (3 * levels + 1), sub, plane_of, crx_dec_plane_len);
+}
+
+/* Like crx_dec_prepad, but the sample holds only its first hdr_bytes (at
+ * least the whole header); load(ctx, dst, offset in the sample, len) reads
+ * each subband straight to its padded place, so nothing is moved.  size =
+ * the whole sample's.  Returns the padded size, or < 0. */
+int crx_dec_load_padded(void *sample, int hdr_bytes, int size,
+                        int (*load)(void *ctx, void *dst, int src_off, int len), void *ctx)
+{
+    uint8_t *sub[CRX_DEC_MAX_SUBBANDS];
+    int plane_of[CRX_DEC_MAX_SUBBANDS];
+    int levels;
+    int hdr = crx_dec_parse(sample, MIN(hdr_bytes, size), &levels, sub, plane_of);
+    if (hdr < 0 || size <= hdr || hdr > hdr_bytes)
+    {
+        return -2;
+    }
+    crx_dec_loader = load;
+    crx_dec_loader_ctx = ctx;
+    int r = crx_dec_pad_subbands(sample, size, hdr, 4 * (3 * levels + 1), sub, plane_of, crx_dec_plane_len);
+    crx_dec_loader = 0;
+    return r;
+}
+
+/* Padded copy by scatter-gather DMA: src (as read, uncached) -> dst (same
+ * alignment rules as crx_dec_prepad's sample); the CPU copies only the
+ * header and fixes the headers / zero gaps in dst.  Returns the padded
+ * size, or < 0 (DMA unavailable: pad in place instead). */
+#define PAD_DMA_MAX 5
+static uint8_t *pad_dma_dst[PAD_DMA_MAX];
+static uint32_t pad_dma_src[PAD_DMA_MAX], pad_dma_len[PAD_DMA_MAX];
+static int pad_dma_n;
+static const uint8_t *pad_dma_from;
+
+static int pad_dma_collect(void *ctx, void *dst, int src_off, int len)
+{
+    if (pad_dma_n == PAD_DMA_MAX) return -1;
+    pad_dma_dst[pad_dma_n] = dst;
+    pad_dma_src[pad_dma_n] = (uint32_t) pad_dma_from + src_off;
+    pad_dma_len[pad_dma_n++] = len;
+    return len;
+}
+
+int crx_dec_pad_dma(const void *src, int size, void *dst)
+{
+    int hb = MIN(1024, size);
+    memcpy(dst, src, hb);
+    pad_dma_n = 0;
+    pad_dma_from = src;
+    int padded = crx_dec_load_padded(dst, hb, size, pad_dma_collect, 0);
+    if (padded < 0)
+    {
+        return padded;      /* also more than PAD_DMA_MAX subbands */
+    }
+    if (sg_copy(pad_dma_dst, pad_dma_src, pad_dma_len, pad_dma_n) != 0)
+    {
+        return -20;
+    }
+    return padded;
+}
+
 int crx_dec_frame(void *sample, int size, void *out, int width, int height, int bits, int pitch_px)
 {
     /* the whole CMP1 box content: its length field (bytes 2-3, 0x30) + 4;
@@ -794,7 +912,7 @@ int crx_dec_frame(void *sample, int size, void *out, int width, int height, int 
     };
     static uint8_t cmp1[52] __attribute__((aligned(32)));
     uint8_t *sub[CRX_DEC_MAX_SUBBANDS];
-    int plane_of[CRX_DEC_MAX_SUBBANDS];
+    int plane_of[CRX_DEC_MAX_SUBBANDS], plane_len[4];
 
     if (!crx_enc_ready() || width < 64 || height < 64 || !sample || !out)
     {
@@ -830,7 +948,9 @@ int crx_dec_frame(void *sample, int size, void *out, int width, int height, int 
         printf("CRX decode %d: %x+%d hdr %x L%d, padding\n", crx_dec_log_frame, sample, size, hdr, levels);
     }
     int t_pad = get_ms_clock();
-    size = crx_dec_pad_subbands(sample, size, hdr, 4 * (3 * levels + 1), sub, plane_of);
+    uint64_t t_pad_us = get_us_clock();
+    size = crx_dec_pad_subbands(sample, size, hdr, 4 * (3 * levels + 1), sub, plane_of, plane_len);
+    crx_dec_pad_us = get_us_clock() - t_pad_us;
     t_pad = get_ms_clock() - t_pad;
     if (size < 0)
     {
@@ -905,7 +1025,7 @@ int crx_dec_frame(void *sample, int size, void *out, int width, int height, int 
         printf("CRX decode %d: %s after %d ms\n", crx_dec_log_frame, timed_out ? "no result" : "done", get_ms_clock() - t0);
     }
     crx_dec_logf("%4d %dx%d %d-bit L%d planes %7d %7d %7d %7d  %s %d ms (pad %d ms)\n", crx_dec_log_frame++, width, height, bits, levels,
-                 crx_dec_plane_len[0], crx_dec_plane_len[1], crx_dec_plane_len[2], crx_dec_plane_len[3],
+                 plane_len[0], plane_len[1], plane_len[2], plane_len[3],
                  timed_out ? "ERROR" : (void *) crx_dec_status == out ? "ok" : "ok?", get_ms_clock() - t0, t_pad);
     if (timed_out)
     {
@@ -966,6 +1086,11 @@ int crx_enc_ready(void) { return 0; }
 int crx_enc_setup(int width, int height, int bits, int pitch_px, int lossy) { return -1; }
 int crx_enc_frame(void *src, int x_off, void *out, int out_max, int *enc_us, int *copy_us) { return -1; }
 int crx_dec_frame(void *sample, int size, void *out, int width, int height, int bits, int pitch_px) { return -1; }
+int crx_dec_last_pad_us(void) { return 0; }
+int crx_dec_prepad(void *sample, int size) { return -1; }
+int crx_dec_pad_dma(const void *src, int size, void *dst) { return -1; }
+int crx_dec_load_padded(void *sample, int hdr_bytes, int size,
+                        int (*load)(void *ctx, void *dst, int src_off, int len), void *ctx) { return -1; }
 void crx_dec_done(void) { }
 void crx_enc_done(void) { }
 
