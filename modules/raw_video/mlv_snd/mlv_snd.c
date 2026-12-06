@@ -149,6 +149,12 @@ static uint64_t mlv_snd_d8_start = 0;
 static volatile uint32_t mlv_snd_d8_dropped = 0;
 static int mlv_snd_d8_open = 0;     /* Canon's input is open */
 static int mlv_snd_d8_failed = 0;   /* didn't open: don't retry every frame */
+/* the input is opened by the writer task, not in mlv_lite's vsync
+ * callback: that runs in Canon's LiveView task, and SoundDevInOpen /
+ * SoundDevInStart wait on Canon's sound driver - at 59.94 fps LiveView
+ * then stalled and the camera froze ~0.1 s into the take (M6II) */
+static volatile int mlv_snd_d8_start_pending = 0;
+static struct semaphore *mlv_snd_d8_open_sem = NULL;
 
 /* this tells the audio backend that we are going to record sound */
 static ml_cbr_action mlv_snd_snd_rec_cbr (const char *event, void *data)
@@ -426,8 +432,12 @@ static void mlv_snd_stop()
             msleep(20);
         }
 
-        /* no ASIF buffer chain to run out: stop Canon's input, then the writer */
+        /* no ASIF buffer chain to run out: stop Canon's input, then the
+         * writer (an input start still pending is dropped) */
+        take_semaphore(mlv_snd_d8_open_sem, 0);
+        mlv_snd_d8_start_pending = 0;
         mlv_snd_d8_stop_input();
+        give_semaphore(mlv_snd_d8_open_sem);
         mlv_snd_state = MLV_SND_STATE_SOUND_STOP_TASK;
     }
     
@@ -588,6 +598,26 @@ static void mlv_snd_writer(int unused)
                 break;
                 
             case MLV_SND_STATE_SOUND_RUNNING:
+
+                if (mlv_snd_d8_start_pending)
+                {
+                    /* DIGIC 8: open Canon's input here (see above) */
+                    take_semaphore(mlv_snd_d8_open_sem, 0);
+                    if (mlv_snd_d8_start_pending && mlv_snd_state == MLV_SND_STATE_SOUND_RUNNING)
+                    {
+                        mlv_snd_d8_start_pending = 0;
+                        if (!mlv_snd_d8_start_input())
+                        {
+                            /* stay READY (the stop path cleans up), but don't retry */
+                            mlv_snd_d8_failed = 1;
+                            mlv_snd_state = MLV_SND_STATE_READY;
+                            bmp_printf(FONT(FONT_MED, COLOR_RED, COLOR_BLACK), 10, 130, "audio: sound input didn't open");
+                            beep();
+                        }
+                    }
+                    give_semaphore(mlv_snd_d8_open_sem);
+                    break;
+                }
             
                 /* receive write job from dispatcher */
                 if(msg_queue_receive(mlv_snd_buffers_done, &buffer, 500))
@@ -632,7 +662,8 @@ static void mlv_snd_writer(int unused)
                 break;
             
             default:
-                msleep(100);
+                /* READY: the input start (DIGIC 8) comes in soon */
+                msleep(mlv_snd_state == MLV_SND_STATE_READY ? 5 : 100);
                 break;
         }
     }
@@ -709,6 +740,7 @@ static void mlv_snd_cbr_starting(uint32_t event, void *ctx, mlv_hdr_t *hdr)
     
     /* reset all variables first */
     mlv_snd_d8_failed = 0;
+    mlv_snd_d8_start_pending = 0;
     mlv_snd_file_num = UINT16_MAX;
     mlv_snd_frame_number = 0;
     mlv_snd_frames_queued = 0;
@@ -751,15 +783,8 @@ static void mlv_snd_cbr_started(uint32_t event, void *ctx, mlv_hdr_t *hdr)
          * putting them back (as before) moved the first slot's first two
          * blocks behind the second slot - by then slot 1 was written and
          * handed back, and 1 s of sound was lost */
+        mlv_snd_d8_start_pending = 1;
         mlv_snd_state = MLV_SND_STATE_SOUND_RUNNING;
-        if (!mlv_snd_d8_start_input())
-        {
-            /* stay READY (the stop path cleans up), but don't retry */
-            mlv_snd_d8_failed = 1;
-            mlv_snd_state = MLV_SND_STATE_READY;
-            bmp_printf(FONT(FONT_MED, COLOR_RED, COLOR_BLACK), 10, 130, "audio: sound input didn't open");
-            beep();
-        }
         return;
     }
     
@@ -931,6 +956,7 @@ static unsigned int mlv_snd_init()
     /* DIGIC 8: Canon's sound input instead of ASIF DMA (M6II stubs) */
     mlv_snd_d8 = (get_digic_version() >= 8);
     mlv_snd_d8_stop_sem = create_named_semaphore("mlv_snd_d8_stop", 0);
+    mlv_snd_d8_open_sem = create_named_semaphore("mlv_snd_d8_open", 1);
 
     trace_write(trace_ctx, "mlv_snd_init: init queues");
     mlv_snd_buffers_empty = (struct msg_queue *) msg_queue_create("mlv_snd_buffers_empty", MLV_SND_BLOCKS_PER_SLOT * MLV_SND_SLOTS);
