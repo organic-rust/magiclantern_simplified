@@ -177,6 +177,7 @@ static CONFIG_INT("raw.small.hacks", small_hacks, 1);
 
 static CONFIG_INT("raw.h264.proxy", h264_proxy_menu, 0);
 static CONFIG_INT("raw.sync_beep", sync_beep, 1);
+static CONFIG_INT("raw.write.idx", write_idx, 0);
 
 static CONFIG_INT("raw.output_format", output_format, 3);
 #define OUTPUT_14BIT_NATIVE 0
@@ -327,6 +328,10 @@ extern int efic_temp;
 static int tl_temp0 = 0;
 #define SENSOR_CELSIUS(t) (is_camera("M6II", "1.1.1") && (t) ? (t) - 128 : -999)
 static int tl_early_stop = 0;
+
+/* take start, step by step into Canon's debug log (dmlog), to see where a
+ * take start stops (task context only) */
+#define TAKE_STEP(name) DryosDebugMsg(0, 15, "mlv_lite step %s %d", name, get_ms_clock() - tl_t0)
 
 static void tl_add(char type, int a, int b, int c)
 {
@@ -4315,6 +4320,120 @@ void init_mlv_chunk_headers(struct raw_info *raw_info)
     vidf_hdr.frameSpace = VIDF_HDR_SIZE - sizeof(mlv_vidf_hdr_t);
 }
 
+/* The take's index, <clip>.IDX, written as it records (Write index):
+ * mlv_play's format, an MLVI header (fileNum = chunks + 1) and one XREF
+ * block listing every block but NULLs in file order (chunk, offset,
+ * VIDF / AUDF / other); VERS blocks aren't listed.  Players find any
+ * frame without walking the clip's block headers first.  Entries collect
+ * in RAM, go to the file IDX_BUF_N at a time; the header gets its count
+ * at the end.  Anything unexpected (a write group that isn't whole
+ * blocks, a write error) and the file is removed: no index rather than a
+ * wrong one.  Main card only (not with card spanning). */
+static GUARDED_BY(RawRecTask) int mlv_chunk = 0;               /* MLV chunk index from header */
+
+#define IDX_BUF_N 1024
+static mlv_xref_t *idx_buf;
+static FILE *idx_file;
+static int idx_n, idx_bad;
+static uint32_t idx_total;
+static char idx_name[FIO_MAX_PATH_LENGTH];
+
+static void idx_flush(void)
+{
+    int bytes = idx_n * sizeof(mlv_xref_t);
+    if (idx_n && FIO_WriteFile(idx_file, idx_buf, bytes) != bytes) idx_bad = 1;
+    idx_n = 0;
+}
+
+static void idx_add(int chunk, uint64_t offset, mlv_hdr_t *hdr)
+{
+    if (!idx_file || idx_bad || !memcmp(hdr->blockType, "NULL", 4)) return;
+    mlv_xref_t *x = &idx_buf[idx_n++];
+    memset(x, 0, sizeof(*x));
+    x->fileNumber = chunk;
+    x->frameOffset = offset;
+    x->frameType = !memcmp(hdr->blockType, "VIDF", 4) ? MLV_FRAME_VIDF
+                 : !memcmp(hdr->blockType, "AUDF", 4) ? MLV_FRAME_AUDF : MLV_FRAME_UNSPECIFIED;
+    idx_total++;
+    if (idx_n == IDX_BUF_N) idx_flush();
+}
+
+/* a group of blocks just written to chunk at offset */
+static void idx_add_group(int chunk, uint64_t offset, void *ptr, int size)
+{
+    if (!idx_file || idx_bad) return;
+    int pos = 0;
+    while (pos + (int) sizeof(mlv_hdr_t) <= size)
+    {
+        mlv_hdr_t *h = (mlv_hdr_t *)((uint8_t *) ptr + pos);
+        if (h->blockSize < sizeof(mlv_hdr_t) || pos + (int) h->blockSize > size) break;
+        idx_add(chunk, offset + pos, h);
+        pos += h->blockSize;
+    }
+    if (pos != size) idx_bad = 1;
+}
+
+static void idx_write_header(void)
+{
+    mlv_file_hdr_t h = file_hdr[0];
+    h.blockSize = sizeof(mlv_file_hdr_t);
+    h.videoFrameCount = 0;
+    h.audioFrameCount = 0;
+    h.fileNum = mlv_chunk + 1;
+    mlv_xref_hdr_t x;
+    memset(&x, 0, sizeof(x));
+    mlv_set_type((mlv_hdr_t *) &x, "XREF");
+    x.blockSize = sizeof(x) + idx_total * sizeof(mlv_xref_t);
+    x.frameType = 3;
+    x.entryCount = idx_total;
+    if (FIO_WriteFile(idx_file, &h, sizeof(h)) != sizeof(h)) idx_bad = 1;
+    if (FIO_WriteFile(idx_file, &x, sizeof(x)) != sizeof(x)) idx_bad = 1;
+}
+
+/* after the MLVI header is filled in, before the first chunk's headers */
+static void idx_start(void)
+{
+    idx_file = 0; idx_n = 0; idx_bad = 0; idx_total = 0;
+    if (!write_idx || card_spanning) return;
+    int n = strlen(raw_movie_filename);
+    if (n < 4 || n >= (int) sizeof(idx_name)) return;
+    strcpy(idx_name, raw_movie_filename);
+    strcpy(idx_name + n - 3, "IDX");
+    if (!idx_buf) idx_buf = malloc(IDX_BUF_N * sizeof(mlv_xref_t));
+    if (!idx_buf) return;
+    FIO_RemoveFile(idx_name);       /* an older take's, same name */
+    idx_file = FIO_CreateFile(idx_name);
+    if (idx_file) idx_write_header();      /* count 0 for now */
+}
+
+/* take over: the count into the header, or no index at all */
+static void idx_finish(int keep)
+{
+    if (!idx_file) return;
+    idx_flush();
+    if (keep && !idx_bad && idx_total)
+    {
+        FIO_SeekSkipFile(idx_file, 0, SEEK_SET);
+        idx_write_header();
+    }
+    FIO_CloseFile(idx_file);
+    idx_file = 0;
+    if (!keep || idx_bad || !idx_total) FIO_RemoveFile(idx_name);
+    printf("Index: %d entries%s\n", idx_total, idx_bad ? ", not kept" : "");
+}
+
+/* a header block at the chunk's current position */
+static int mlv_write_hdr_idx(FILE *f, mlv_hdr_t *hdr, int chunk)
+{
+    int64_t pos = FIO_SeekSkipFile(f, 0, SEEK_CUR);
+    char step[12] = "block ....";
+    memcpy(step + 6, hdr->blockType, 4);
+    TAKE_STEP(step);
+    int ok = mlv_write_hdr(f, hdr);
+    if (ok) idx_add(chunk, pos, hdr);
+    return ok;
+}
+
 static REQUIRES(RawRecTask)
 int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
 {
@@ -4322,21 +4441,23 @@ int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
     int fail = 0;
     
     /* all chunks contain the MLVI header */
-    fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&file_hdr[card_index]);
+    fail |= !mlv_write_hdr_idx(f, (mlv_hdr_t *)&file_hdr[card_index], chunk);
     
     /* only the first chunk contains this information if nothing changes */
     if(chunk == 0)
     {
-        fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&rawi_hdr);
-        fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&rawc_hdr);
-        fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&idnt_hdr);
-        fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&expo_hdr);
-        fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&lens_hdr);
-        fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&rtci_hdr);
-        fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&wbal_hdr);
+        fail |= !mlv_write_hdr_idx(f, (mlv_hdr_t *)&rawi_hdr, chunk);
+        fail |= !mlv_write_hdr_idx(f, (mlv_hdr_t *)&rawc_hdr, chunk);
+        fail |= !mlv_write_hdr_idx(f, (mlv_hdr_t *)&idnt_hdr, chunk);
+        fail |= !mlv_write_hdr_idx(f, (mlv_hdr_t *)&expo_hdr, chunk);
+        fail |= !mlv_write_hdr_idx(f, (mlv_hdr_t *)&lens_hdr, chunk);
+        fail |= !mlv_write_hdr_idx(f, (mlv_hdr_t *)&rtci_hdr, chunk);
+        fail |= !mlv_write_hdr_idx(f, (mlv_hdr_t *)&wbal_hdr, chunk);
+        TAKE_STEP("version blocks");
         fail |= mlv_write_vers_blocks(f, mlv_start_timestamp);
     }
     
+    TAKE_STEP("queued blocks");
     /* write all queued blocks, if any */
     uint32_t msg_count = 0;
     msg_queue_count(mlv_block_queue, &msg_count);
@@ -4348,7 +4469,7 @@ int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
         /* there is a block in the queue, try to get that block */
         if(!msg_queue_receive(mlv_block_queue, &block, 0))
         {
-            fail |= !mlv_write_hdr(f, block);
+            fail |= !mlv_write_hdr_idx(f, block, chunk);
             free(block);
         }
     }
@@ -4359,6 +4480,7 @@ int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
         return 0;
     }
     
+    TAKE_STEP("header pad");
     int hdr_size = FIO_SeekSkipFile(f, 0, SEEK_CUR);
     
     /* insert a null block so the header size is multiple of 512 bytes */
@@ -4460,7 +4582,6 @@ static void mlv_test_clip_task()
 }
 
 static GUARDED_BY(RawRecTask) int file_size_limit = 0;         /* have we run into the 4GB limit? */
-static GUARDED_BY(RawRecTask) int mlv_chunk = 0;               /* MLV chunk index from header */
 
 /* the take's results, for the take log */
 static double vfit_video_fps = 0, vfit_audio_hz = 0;
@@ -4578,6 +4699,7 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         if (written_chunk[card_index] + group_size < 0xFFFFFFFF)
         {
             printf("Failed before 4GB limit. Card full?\n");
+            idx_bad = 1;
             /* don't try and write the remaining frames, the card is full */
             if (card_spanning)
                 take_semaphore(write_queue_sem, 0);
@@ -4624,6 +4746,7 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
             written_total[card_index] += group_size;
             written_chunk[card_index] += group_size;
             chunk_frame_count[card_index] += num_frames;
+            if (card_index == 0) idx_add_group(mlv_chunk, written_chunk[card_index] - group_size, ptr, group_size);
         }
         else /* new chunk didn't work, card full */
         {
@@ -4640,6 +4763,7 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         written_total[card_index] += group_size;
         written_chunk[card_index] += group_size;
         chunk_frame_count[card_index] += num_frames;
+        if (card_index == 0) idx_add_group(mlv_chunk, written_chunk[card_index] - group_size, ptr, group_size);
     }
     
     return 1;
@@ -4719,6 +4843,7 @@ static void tl_print(int early_stop, int named)
                         rate_fit_err_ppm(&vfit), (int) vfit.n,
                         (int) vfit_audio_hz, (int) ((vfit_audio_hz - (int) vfit_audio_hz) * (double) 1000),
                         vfit_audio_err_ppm, vfit_audio_nominal,
+                        vfit_audio_hz <= 0 && vfit_audio_nominal ? ", audio rate not measured (take under ~4 s): video rate" :
                         vfit_audio_hz <= 0 ? ", no sound" :
                         vfit_meta != (uint32_t) (vfit_video_fps * FPS_META_DENOM + (double) 0.5)
                             ? ", fps relative to the audio clock" : ", audio clock too uncertain: video rate");
@@ -4805,6 +4930,7 @@ int write_start_warmup(FILE *f, int fps)
         memcpy(buf, &hdr, sizeof(hdr));
 
         int t = get_ms_clock();
+        TAKE_STEP("warm-up write");
         if (FIO_WriteFile(f, buf, block) != block)
         {
             return -1;
@@ -5020,6 +5146,7 @@ void raw_video_rec_task(uint32_t card_index)
         writing_queue_reset();
         give_semaphore(settings_sem);
 
+        TAKE_STEP("preparing");
         mlv_rec_call_cbr(MLV_REC_EVENT_PREPARING, NULL);
 
         ps_movie = MOVIE_1TO1_SOURCE;
@@ -5101,6 +5228,7 @@ void raw_video_rec_task(uint32_t card_index)
 
         /* disable Canon's powersaving (30 min in LiveView) */
         powersave_prohibit();
+        TAKE_STEP("layout");
 
         /* DIGIC 8: switch the camera's layout and depth first, so the raw
          * parameters detected below (and BPP) describe what it will send */
@@ -5120,7 +5248,9 @@ void raw_video_rec_task(uint32_t card_index)
         }
 
         /* wait for two frames to be sure everything is refreshed */
+        TAKE_STEP("wait frames");
         wait_lv_frames(2);
+        TAKE_STEP("raw params");
 
         /* detect raw parameters (geometry, black level etc); the 1:1
          * source doesn't use LiveView's raw stream */
@@ -5152,6 +5282,7 @@ void raw_video_rec_task(uint32_t card_index)
             printf("Camera kept %d-bit\n", raw_info.bits_per_pixel);
         }
 
+        TAKE_STEP("buffers");
         take_semaphore(settings_sem, 0);
         update_resolution_params();
         if (ps_take)
@@ -5199,6 +5330,7 @@ void raw_video_rec_task(uint32_t card_index)
         }
 
         /* create output file */
+        TAKE_STEP("file");
         raw_movie_filename = get_next_raw_movie_file_name();
         if (raw_movie_filename == NULL)
         {
@@ -5216,24 +5348,31 @@ void raw_video_rec_task(uint32_t card_index)
         raw_movie_file_created = 1;
 
         /* Need to start the recording of audio before the init of the mlv chunk */
+        TAKE_STEP("starting cbr");
         mlv_rec_call_cbr(MLV_REC_EVENT_STARTING, NULL);
+        TAKE_STEP("headers");
 
         init_mlv_chunk_headers(ps_take ? &ps_raw_info : &raw_info);
+        TAKE_STEP("headers init done");
         if (ps_take)
         {
             ps_fix_headers();
         }
+        idx_start();
+        TAKE_STEP("index file done");
         written_total[card_index] = written_chunk[card_index] = write_mlv_chunk_headers(f, mlv_chunk, card_index);
         if (!written_chunk[card_index])
         {
             REC_FAIL( "Card Full");
             goto cleanup;
         }
+        TAKE_STEP("hack liveview");
         if (!ps_take)
         {
             hack_liveview(0);
             liveview_hacked = 1;
         }
+        TAKE_STEP("warm-up");
 
         /* try a sync beep (not very precise, but better than nothing) */
         if(sync_beep)
@@ -5319,6 +5458,7 @@ void raw_video_rec_task(uint32_t card_index)
         }
         written_total[card_index] += warmup_bytes;
         written_chunk[card_index] += warmup_bytes;
+        TAKE_STEP("warm-up done");
 
         /* signal start of recording to the compression task */
         // FIXME SJE let's not use INT_MAX as a signal with meaning,
@@ -5336,6 +5476,7 @@ void raw_video_rec_task(uint32_t card_index)
         {
             msleep(10);
         }
+        TAKE_STEP("measure done");
 
         /* this will enable the vsync CBR and the other task(s) */
         tl_add('R', 0, 0, 0);
@@ -5835,6 +5976,8 @@ cleanup:
         vfit_finish();
         finish_chunk(f, card_index);
     }
+    if (card_index == 0)
+        idx_finish(written_total[0] && raw_movie_file_created);
     if (take_log && card_index == 0)
     {
         /* a take without a file (failed start) goes to MLV_TL.LOG, not
@@ -6221,6 +6364,14 @@ static struct menu_entry raw_video_menu[] =
                 .choices = CHOICES("OFF", "Buffers", "Buffer usage"),
                 .max = 2,
                 .help = "Displays a graph of the current buffer usage and expected frames.",
+                .advanced = 1,
+            },
+            {
+                .name = "Write index",
+                .priv = &write_idx,
+                .max = 1,
+                .help  = "Write <clip>.IDX with the take: where every frame is, so players",
+                .help2 = "(mlv_play) needn't read through the clip first. Not with card spanning.",
                 .advanced = 1,
             },
             {
@@ -6808,6 +6959,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(start_warmup)
     MODULE_CONFIG(take_log)
     MODULE_CONFIG(sync_beep)
+    MODULE_CONFIG(write_idx)
     MODULE_CONFIG(output_format)
     MODULE_CONFIG(crx_compress)
     MODULE_CONFIG(h264_proxy_menu)
