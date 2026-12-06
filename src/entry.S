@@ -84,4 +84,17 @@ _ml_base_address:
 _continue_start:
 #endif
 
+	/* R0 from reboot.c, kept for later (M6II: the card's ML settings
+	 * files, read with the bootloader's driver - m6ii_card_files; other
+	 * cameras: whatever R0 held).  In .data: BSS is zeroed after this. */
+	LDR	R1, =boot_r0
+	STR	R0, [R1]
 	B	copy_and_restart
+	.ltorg
+
+	.data
+	.align 2
+	.globl boot_r0
+boot_r0:
+	.word 0
+	.text

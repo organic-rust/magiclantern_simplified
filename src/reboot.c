@@ -251,6 +251,66 @@ static void memset32(uint32_t * buf, uint32_t val, size_t size)
     }
 }
 
+#ifdef CONFIG_M6II
+/* M6II: which ML settings files are on the card, read with the
+ * bootloader's own card driver and file system (ROM0, Thumb) before
+ * anything else can.  The main firmware reads the card only ~1 s after
+ * power-on, after LiveView's first set-up, which full32_core has to
+ * precede.  The bootloader's sequence for AUTOEXEC.BIN (0xE000A0EA):
+ * file system set-up 0xE000C06C, card up 0xE000AB12, load 0xE000ABCC
+ * (state 0xE000AB0A(2) = card ready); before jumping here it takes the
+ * card down again (0xE000AB52) - so the same calls, then down.  It runs
+ * with interrupts off (cpsid at reset), as we do here; its data lives
+ * at 0x111980.. 0x114600, which the copy to RESTARTSTART overwrites,
+ * so this goes first.  Path lookup 0xE000E3B8(volume 0, "/path",
+ * &node) walks directories ("/" + the bootloader's AUTOEXEC.BIN name
+ * in 0xE000BF2C); 0xE000E5DC releases the node.
+ * Returns bit i for names[i] found; 0 if the card wasn't ready. */
+static uint32_t m6ii_card_files(void)
+{
+    void (*fs_setup)(void) = (void *) 0xE000C06D;
+    void (*card_up)(void) = (void *) 0xE000AB13;
+    int (*card_state)(int) = (void *) 0xE000AB0B;
+    int (*lookup)(int, const char *, void **) = (void *) 0xE000E3B9;
+    void (*release)(void *) = (void *) 0xE000E5DD;
+    void (*card_down)(void) = (void *) 0xE000AB53;
+    /* keep in step with full32_core.c (M6II_CARD_*) */
+    static const char *const names[] = {
+        "/AUTOEXEC.BIN", "/ML/SETTINGS/d8_modes.en", "/ML/SETTINGS/d8_32.on", "/ML/SETTINGS/d8_32c.on",
+    };
+    uint32_t found = 0;
+    fs_setup();
+    card_up();
+    if (card_state(2))
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            /* as written (long name), then in capitals (the 8.3 name), in
+             * case the look-up compares case */
+            char up[32];
+            int k = 0;
+            for (; names[i][k] && k < 31; k++)
+            {
+                char c = names[i][k];
+                up[k] = (c >= 'a' && c <= 'z') ? c - 32 : c;
+            }
+            up[k] = 0;
+            for (int pass = 0; pass < 2 && !(found & (1 << i)); pass++)
+            {
+                void *node = 0;
+                if (lookup(0, pass ? up : names[i], &node) >= 0 && node)
+                {
+                    found |= 1 << i;
+                    release(node);
+                }
+            }
+        }
+    }
+    card_down();
+    return found;
+}
+#endif
+
 #ifdef CONFIG_DUAL_DIGIC
 static void set_S_TX_DATA(int value)
 {
@@ -280,6 +340,11 @@ cstart( void )
         MEM(LEDRED)  = LEDON; // do we need the red too ?
     #elif defined(CARD_LED_ADDRESS) && defined(LEDON) // A more portable way, hopefully
         MEM(CARD_LED_ADDRESS) = LEDON;
+    #endif
+
+    #ifdef CONFIG_M6II
+    /* before the copy: it overwrites the bootloader's data */
+    uint32_t card_files = m6ii_card_files() | 0x4D360000;
     #endif
 
     blob_memcpy(
@@ -375,8 +440,14 @@ cstart( void )
        (usually by resizing some memory allocation pool and choosing RESTARTSTART in the newly created space).
     */
     qprint("[boot] copy_and_restart "); qprintn(RESTARTSTART); qprint("\n");
+    #ifdef CONFIG_M6II
+    /* in R0: entry.S keeps it (boot_r0) for full32_core */
+    void __attribute__((long_call)) (*copy_and_restart)(uint32_t) = (void*) RESTARTSTART;
+    copy_and_restart(card_files);
+    #else
     void __attribute__((long_call)) (*copy_and_restart)() = (void*) RESTARTSTART;
     copy_and_restart();
+    #endif
 
     // Unreachable
     while(1)

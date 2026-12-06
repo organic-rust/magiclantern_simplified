@@ -40,6 +40,7 @@ extern int _FIO_GetFileSize(const char *filename, uint32_t *size);
 #include "ptp.h"
 #include "patch.h"
 #include "propvalues.h"
+#include "property.h"
 
 #define SEQ_STATE           0x1AB1C     /* +8 CMOS table, +0xC EngIO table */
 #define SEQ_MODE            (0x10D88 + 8)
@@ -770,8 +771,25 @@ static int file_exists(const char *path)
 }
 
 /* 1 = full 3:2 enabled, 0 = not, -1 = card not readable yet */
+/* the card's ML settings files as the bootloader found them (reboot.c
+ * m6ii_card_files, via entry.S): 0x4D36 in the top half when set, bit 0
+ * AUTOEXEC.BIN (the look-up works), 1 d8_modes.en, 2 d8_32.on, 3
+ * d8_32c.on.  Trusted only with AUTOEXEC.BIN and d8_modes.en found (a
+ * look-up that missed ML's own names leaves it to DryOS' card read).
+ * Known at once, where DryOS reads the card only after LiveView's first
+ * set-up (UHS-I cards ~1 s).  entry.S keeps it (boot_r0): it is
+ * assembled without camera defines. */
+extern uint32_t boot_r0;
+#define boot_card_files boot_r0
+#define BL_FILES(bits) (((boot_card_files >> 16) == 0x4D36 && (boot_card_files & 3) == 3) ? (int)((boot_card_files & (bits)) == (bits)) : -1)
+
 static int full32_enabled_on_card(void)
 {
+    int bl = BL_FILES(6);
+    if (bl >= 0)
+    {
+        return bl;
+    }
     if (!file_exists("B:/AUTOEXEC.BIN"))
     {
         return -1;
@@ -782,6 +800,11 @@ static int full32_enabled_on_card(void)
 /* d8_modes keeps this while 'LiveView picture' = Centred in 3x3 3:2 */
 static int centred_on_card(void)
 {
+    int bl = BL_FILES(8);
+    if (bl >= 0)
+    {
+        return bl;
+    }
     return file_exists("B:/ML/SETTINGS/d8_32c.on");
 }
 
@@ -819,7 +842,7 @@ static int overwritten(void)
 
 static void full32_early_task(void)
 {
-    int want = -1, last_count = -2, last_over = 0;
+    int want = -1, last_count = -2, last_over = 0, no24 = 0;
     int want_c33 = -1, last_c33 = 0, setup_logged = 0;
     char line[64];
     /* until LiveView starts (or 5 s): patch when the tables hold exactly
@@ -831,14 +854,14 @@ static void full32_early_task(void)
         int setup = MEM(MEM1_STATE + 0x1C) != 0;
         if (setup && !setup_logged)
         {
-            boot_log_line(!c33_applied ? "LiveView set up" : m6ii_wbcal_state(0) ? "LiveView set up, centred, WB area in" : "LiveView set up, centred, WB area waiting");
+            snprintf(line, sizeof(line), "LiveView set up: patched %d centred %d WB area %d", patched, c33_applied, m6ii_wbcal_state(0));
+            boot_log_line(line);
             setup_logged = 1;
         }
         if (MEM(MEM1_STATE + 0x58) && setup)
         {
-            boot_log_line(!patched ? "LiveView started, not patched" :
-                          !c33_applied ? "LiveView started, patched" :
-                          m6ii_wbcal_state(0) ? "LiveView started, patched, centred, WB area in" : "LiveView started, patched, centred, WB area waiting");
+            snprintf(line, sizeof(line), "LiveView started: patched %d centred %d WB area %d", patched, c33_applied, m6ii_wbcal_state(0));
+            boot_log_line(line);
             break;
         }
         if (want < 0)
@@ -846,7 +869,8 @@ static void full32_early_task(void)
             want = full32_enabled_on_card();
             if (want >= 0)
             {
-                boot_log_line(want ? "card: full 3:2 on" : "card: full 3:2 off");
+                snprintf(line, sizeof(line), "card %x: full 3:2 %s", boot_card_files, want ? "on" : "off");
+                boot_log_line(line);
                 want_c33 = want && centred_on_card();
                 if (want_c33)
                 {
@@ -884,7 +908,21 @@ static void full32_early_task(void)
                 boot_log_line(line);
                 last_count = n;
             }
-            if (n == FULL32_PATCH_VALUES)
+            /* full 3:2 works at 23.976 only (d8_readout_code).  The card
+             * may say no only after LiveView is set up (UI-1 cards: 1 s);
+             * at 29.97 the patched LiveView then recorded 1556 rows of
+             * Canon's shorter frames (the rest another frame's, 2026-12-06).
+             * Canon's movie rate is known before. */
+            extern int prop_get_value(unsigned property, void **addr, size_t *len);
+            uint32_t *vm = 0;
+            size_t vl = 0;
+            int r24 = !prop_get_value(PROP_VIDEO_MODE, (void **) &vm, &vl) && vm && vl > 8 && vm[2] == 2398;
+            if (n == FULL32_PATCH_VALUES && !r24 && !no24)
+            {
+                boot_log_line("not 23.976: no patch");
+                no24 = 1;
+            }
+            if (n == FULL32_PATCH_VALUES && r24)
             {
                 engio_later = 0;
                 patch_tables();
