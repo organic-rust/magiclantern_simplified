@@ -28,6 +28,7 @@
 #include "fw-signature.h"
 #include "disp_direct.h"
 #include <string.h>
+#include "boot_diag.h"
 #include <qemu-util.h>
 
 #define STR(x) STRx(x)

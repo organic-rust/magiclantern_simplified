@@ -33,6 +33,7 @@ extern uint32_t _text_start[], _text_end[];
 
 static int my_init_task(int a, int b, int c, int d)
 {
+    boot_diag(4);
 #ifdef ARMLIB_OVERFLOWING_BUFFER
     // An overflow in Canon code may write a zero right in the middle of ML code
     uint32_t * backup_address = 0;
@@ -87,6 +88,7 @@ static int my_init_task(int a, int b, int c, int d)
     // memory check OK, call Canon's init_task
     qprintf("[BOOT] starting init_task %X...\n", &init_task_func);
     int ans = init_task_func(a,b,c,d);
+    boot_diag(5);
 
 
 #ifdef ARMLIB_OVERFLOWING_BUFFER

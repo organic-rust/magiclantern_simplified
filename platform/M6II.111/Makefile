@@ -15,6 +15,14 @@ RESTARTSTART = 0xb8d20 # 0xb0078 in ROM
 
 # Cortex A9, binaries loaded as Thumb
 CFLAGS_PLATFORM = -mthumb -mlong-calls
+# boot diagnostics (src/boot_diag.h): make BOOT_DIAG=1 [BOOT_DIAG_PAD=bytes]
+# BOOT_DIAG_PAD alone: the padding without the blinks (size tests)
+ifdef BOOT_DIAG
+CFLAGS_PLATFORM += -DCONFIG_M6II_BOOT_DIAG=1
+endif
+ifdef BOOT_DIAG_PAD
+CFLAGS_PLATFORM += -DBOOT_DIAG_PAD=$(BOOT_DIAG_PAD)
+endif
 PLATFORM_ARCH = armv7-a
 
 ML_BOOT_OBJ = boot-d678.o

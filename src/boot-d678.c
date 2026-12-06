@@ -3,8 +3,15 @@
  */
 
 #include "dryos.h"
+#define BOOT_DIAG_IMPL
+#include "boot_diag.h"
 #include "boot.h"
 #include "boot-d678.h"
+
+#if defined(BOOT_DIAG_PAD) && BOOT_DIAG_PAD > 0
+/* moves _bss_end up, to a size that didn't boot before */
+static uint8_t boot_diag_pad[BOOT_DIAG_PAD] __attribute__((used));
+#endif
 
 #if !defined(CONFIG_DIGIC_678X)
     #error "Expected D678"
@@ -165,6 +172,7 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
     // Here we already run from relocated code, so it is safe to reinitialize memory.
     fixup_boot_memory();
 #endif
+    boot_diag(3);
 
     // We wrap Canon's create_init_task, allowing us to modify the
     // struct that it takes, which holds a bunch of OS info.
@@ -291,6 +299,7 @@ copy_and_restart(int offset)
     // but before doing so we make our edits.
 
     zero_bss();
+    boot_diag(2);
 
     // Copy the firmware to somewhere safe in memory
     const uint8_t *const firmware_start = (void *)MAIN_FIRMWARE_ADDR;

@@ -54,6 +54,7 @@ extern void platform_post_init();
 
 #if defined(CONFIG_MMU_REMAP)
 #include "patch.h"
+#include "boot_diag.h"
 #endif
 
 static int _hold_your_horses = 1; // 0 after config is read
@@ -410,6 +411,7 @@ static void led_fade(int arg1, void * on)
  */
 static void my_big_init_task()
 {
+    boot_diag(6);
     _mem_init();
     _find_ml_card();
 
@@ -480,6 +482,7 @@ static void my_big_init_task()
     menu_init();
     debug_init();
     call_init_funcs(); // among other things, this initialises modules
+    boot_diag(7);
     msleep(200); // leave some time for property handlers to run
 
 #ifdef CONFIG_XF605
@@ -532,6 +535,7 @@ static void my_big_init_task()
 #endif
 
     ml_started = 1;
+    boot_diag(8);
 }
 
 /** Blocks execution until config is read */
