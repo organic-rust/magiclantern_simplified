@@ -125,8 +125,25 @@
 #define MODULE_KEY_PRESS_AF_POINT            (54)
 #define MODULE_KEY_UNPRESS_AF_POINT          (55)
 #define MODULE_KEY_UNPRESS_ERASE             (56)
+/* arrow releases, on models that send one per key instead of UNPRESS_UDLR */
+#define MODULE_KEY_UNPRESS_LEFT              (57)
+#define MODULE_KEY_UNPRESS_RIGHT             (58)
+#define MODULE_KEY_UNPRESS_UP                (59)
+#define MODULE_KEY_UNPRESS_DOWN              (60)
 
 int module_translate_key(int key, int dest);
+
+/* Is the key of a PRESS code held down now?  1 / 0, or -1 where the model
+ * can't tell (then wait for its UNPRESS event).  For press-and-hold in
+ * modules: some models send no release for some keys. */
+int module_key_held(int module_key);
+
+/* mlv_play's key layout, from the platform's MLV_PLAY_CONTROL_SET_n
+ * (internals.h): 0 = the original (SET opens the button bar), 1 = direct
+ * keys (left / right clip, hold to skip, rear dial scrubs, SET pause,
+ * up / down volume, INFO metadata).  Modules are built once for every
+ * model, so they ask at run time. */
+int mlv_play_control_set(void);
 #define MODULE_KEY_CANON     0
 #define MODULE_KEY_PORTABLE  1
 

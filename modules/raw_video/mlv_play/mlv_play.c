@@ -47,6 +47,7 @@
 #include "../../raw_twk/raw_twk.h"
 #include "../../silent/lossless.h"
 #include <raw_layout.h>
+#include <lv_play.h>
 
 /* DIGIC 8 builds have no Canon LJ92 decoder stub (and record CRX, not
  * LJ92): without it, LJ92 frames say "no decompression on this model" */
@@ -60,6 +61,111 @@ extern int crx_dec_frame(void *sample, int size, void *out, int width, int heigh
     __attribute__((weak, alias("mlv_play_no_crx")));
 static void mlv_play_no_crx_done() { }
 extern void crx_dec_done(void) __attribute__((weak, alias("mlv_play_no_crx_done")));
+/* M6II: CRX clips through LiveView's developer (platform/M6II.111/lv_play.c) */
+static int mlv_play_no_lv_play() { return LV_PLAY_UNSUPPORTED; }
+extern int lv_play_file(const char *filename, struct lv_play_ctl *ctl)
+    __attribute__((weak, alias("mlv_play_no_lv_play")));
+/* dual-core cameras only (dryos.h declares it under CONFIG_DUAL_CORE) */
+static uint32_t mlv_play_task_create_any(const char *name, uint32_t prio, uint32_t stack, void *entry, void *arg, int cpu)
+{
+    return (uint32_t) task_create(name, prio, stack, entry, arg);
+}
+extern uint32_t task_create_ex(const char *name, uint32_t prio, uint32_t stack, void *entry, void *arg, int cpu)
+    __attribute__((weak, alias("mlv_play_task_create_any")));
+/* M6II: CRX frames developed by Canon's movie developer in PLAY mode
+ * (platform/M6II.111/play_dev.c) */
+static int mlv_play_no_play_dev() { return -1; }
+extern int play_dev_frame(void *raw, int w, int h, int black, int crop_x, int crop_y)
+    __attribute__((weak, alias("mlv_play_no_play_dev")));
+static void mlv_play_no_play_dev_end() { }
+extern void play_dev_end(void) __attribute__((weak, alias("mlv_play_no_play_dev_end")));
+static int mlv_play_no_play_dev_avail() { return 0; }
+static const char *mlv_play_no_play_dev_msg() { return ""; }
+extern const char *play_dev_message(void) __attribute__((weak, alias("mlv_play_no_play_dev_msg")));
+extern int play_dev_available(void) __attribute__((weak, alias("mlv_play_no_play_dev_avail")));
+
+/* key layout (module.c, from the platform's MLV_PLAY_CONTROL_SET_n) and
+ * key state; older cores have neither: the original layout */
+static int mlv_play_no_control_set() { return 0; }
+extern int mlv_play_control_set(void) __attribute__((weak, alias("mlv_play_no_control_set")));
+static int mlv_play_no_key_held(int key) { return -1; }
+extern int module_key_held(int key) __attribute__((weak, alias("mlv_play_no_key_held")));
+static int mlv_play_ctl_set = 0;
+
+/* RGBA overlay models (DIGIC 6-8): ML's 8-bit buffer is copied into the
+ * displayed layer without its fully transparent pixels outside LiveView,
+ * so COLOR_EMPTY never erases there; this clears the layer.  Other
+ * models: nothing to do */
+static void mlv_play_no_rgba_clear() { }
+extern void rgba_buffer_clear(void) __attribute__((weak, alias("mlv_play_no_rgba_clear")));
+static int mlv_play_no_crx_pad() { return 0; }
+extern int crx_dec_last_pad_us(void) __attribute__((weak, alias("mlv_play_no_crx_pad")));
+
+/* Timing of each playback step, averaged over PT_N frames, shown on screen
+ * and printed to the console: card read, CRX subband alignment (CPU),
+ * CRX decode (Canon's hardware), drawing, and frames shown per second. */
+#define PT_N 24
+enum { PT_READ, PT_ALIGN, PT_DECODE, PT_DRAW, PT_COUNT };
+static volatile uint32_t pt_sum[PT_COUNT];      /* microseconds, this window */
+static volatile uint32_t pt_n[PT_COUNT];
+static uint32_t pt_avg[PT_COUNT];               /* microseconds, last window */
+static uint64_t pt_window_start = 0;
+static uint32_t pt_window_frames = 0;
+static uint32_t pt_fps_x10 = 0;
+
+static void pt_add(int step, uint64_t t0)
+{
+    pt_sum[step] += (uint32_t)(get_us_clock() - t0);
+    pt_n[step]++;
+}
+
+/* render task, after each frame drawn */
+static void pt_frame_shown(void)
+{
+    uint64_t now = get_us_clock();
+    if (!pt_window_start)
+    {
+        pt_window_start = now;
+        pt_window_frames = 0;
+        return;
+    }
+    if (++pt_window_frames < PT_N)
+    {
+        return;
+    }
+    uint32_t dt = (uint32_t)(now - pt_window_start);
+    pt_fps_x10 = dt ? (uint32_t)((uint64_t) pt_window_frames * 10000000 / dt) : 0;
+    for (int i = 0; i < PT_COUNT; i++)
+    {
+        pt_avg[i] = pt_n[i] ? pt_sum[i] / pt_n[i] : 0;
+        pt_sum[i] = 0;
+        pt_n[i] = 0;
+    }
+    printf("PLAYT %d.%d fps  read %d  align %d  decode %d  draw %d ms\n",
+           pt_fps_x10 / 10, pt_fps_x10 % 10, pt_avg[PT_READ] / 1000, pt_avg[PT_ALIGN] / 1000,
+           pt_avg[PT_DECODE] / 1000, pt_avg[PT_DRAW] / 1000);
+    pt_window_start = now;
+    pt_window_frames = 0;
+}
+
+static void pt_show(void)
+{
+    if (!pt_fps_x10) return;
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK), 20, 60,
+               "%2d.%d fps  read %3d  align %3d  dec %3d  draw %3d ms",
+               pt_fps_x10 / 10, pt_fps_x10 % 10, pt_avg[PT_READ] / 1000, pt_avg[PT_ALIGN] / 1000,
+               pt_avg[PT_DECODE] / 1000, pt_avg[PT_DRAW] / 1000);
+}
+
+static void pt_reset(void)
+{
+    for (int i = 0; i < PT_COUNT; i++)
+    {
+        pt_sum[i] = 0; pt_n[i] = 0; pt_avg[i] = 0;
+    }
+    pt_window_start = 0;
+    pt_fps_x10 = 0;
+}
 extern WEAK_FUNC(ret_0) int raw_get_layout(void);
 #include "console.h"
 
@@ -166,6 +272,7 @@ typedef struct
     uint16_t whiteLevel;
     uint16_t layout;        /* RAW_LAYOUT_ML, or RAW_LAYOUT_LSB for decoded CRX frames */
     uint16_t skip;          /* nothing to show (an empty frame, or CRX without a decoder) */
+    uint16_t cropX, cropY;  /* the frame's Mem1 position (VIDF), for the M6II developer */
 } frame_buf_t;
 
 /* set up two queues - one with empty buffers and one with buffers to render */
@@ -1479,6 +1586,17 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
     {
         return;
     }
+    if (buffer->layout == RAW_LAYOUT_LSB && buffer->bitDepth == 12 &&
+        play_dev_frame(buffer->frameBufferAligned, buffer->xRes, buffer->yRes,
+                       buffer->blackLevel, buffer->cropX, buffer->cropY) == 0)
+    {
+        return;
+    }
+    if (play_dev_available() && play_dev_message()[0])
+    {
+        /* why the developer isn't used: shown with the software preview */
+        bmp_printf(FONT(FONT_MED, COLOR_YELLOW, COLOR_BG), 0, 440, "Developer: %s", play_dev_message());
+    }
     raw_set_layout(buffer->layout);
     raw_info.buffer = buffer->frameBufferAligned;
     raw_info.bits_per_pixel = buffer->bitDepth;
@@ -1507,6 +1625,8 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
 static void mlv_play_render_task(uint32_t priv)
 {
     uint32_t redraw_loop = 0;
+
+    pt_reset();
     
     frame_buf_t *buffer_paused = NULL;
     
@@ -1561,7 +1681,11 @@ static void mlv_play_render_task(uint32_t priv)
             break;
         }
 
+        uint64_t pt_t0 = get_us_clock();
         mlv_play_render_frame(buffer);
+        pt_add(PT_DRAW, pt_t0);
+        pt_frame_shown();
+        pt_show();
         
         /* if info display is requested, paint it. todo: thats OSD stuff, so it should be removed from here */
         if(mlv_play_info)
@@ -2037,7 +2161,10 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             FIO_SeekSkipFile(in_file, position + sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace, SEEK_SET);
 
             /* finally read the raw data */
-            if(FIO_ReadFile(in_file, read_buffer, read_size) != (int32_t)read_size)
+            uint64_t pt_t0 = get_us_clock();
+            int pt_read_ok = FIO_ReadFile(in_file, read_buffer, read_size) == (int32_t)read_size;
+            pt_add(PT_READ, pt_t0);
+            if(!pt_read_ok)
             {
                 bmp_printf(FONT_MED, 30, 190, "File ends prematurely during VIDF raw data");
                 beep();
@@ -2053,6 +2180,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             buffer->whiteLevel = rawi_block.raw_info.white_level;
             buffer->layout = RAW_LAYOUT_ML;
             buffer->skip = 0;
+            buffer->cropX = vidf_block.cropPosX;
+            buffer->cropY = vidf_block.cropPosY;
 
             if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_CRX)
             {
@@ -2099,10 +2228,18 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 }
                 if (!r)
                 {
+                    uint64_t pt_d0 = get_us_clock();
                     r = (sample_size > hdr && sample_size <= read_size)
                         ? crx_dec_frame(read_buffer, sample_size, buffer->frameBufferAligned,
                                         rawi_block.xRes, rawi_block.yRes, rawi_block.raw_info.bits_per_pixel, rawi_block.xRes)
                         : -2;
+                    if (!r)
+                    {
+                        uint32_t total = (uint32_t)(get_us_clock() - pt_d0);
+                        uint32_t align = crx_dec_last_pad_us();
+                        pt_sum[PT_ALIGN] += align; pt_n[PT_ALIGN]++;
+                        pt_sum[PT_DECODE] += total > align ? total - align : 0; pt_n[PT_DECODE]++;
+                    }
                 }
                 if (r)
                 {
@@ -2447,10 +2584,625 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
     }
 }
 
+/* M6II 1.1.1: task stacks come from one small kernel heap (0x2D978: free
+ * list at +0xC, blocks [size, next]; ~900 kB, ~100 kB free with the usual
+ * modules).  Canon's task_create_ex asserts when it's full (ERR70
+ * KerTask.c:639, from lv_play_dev starting play_dev's show task, with
+ * d8_modes / rawprev / file_man loaded too).  So the PLAY-mode player's
+ * stacks are tried first-fit on a copy of the free list where they are
+ * created: 1 if they all fit, else 0 (free / largest block in kB). */
+#define MLV_PLAY_STACK_HEAP 0x2D978
+static int mlv_play_stacks_fit(const uint32_t *need, int n_need, int *free_kb, int *largest_kb)
+{
+    *free_kb = *largest_kb = 0;
+    if (!is_camera("M6II", "1.1.1")) return 1;
+    uint32_t blk[32];
+    int n = 0, total = 0;
+    uint32_t old = cli();
+    for (uint32_t a = MEM(MLV_PLAY_STACK_HEAP + 0xC); a && n < COUNT(blk); a = MEM(a + 4))
+    {
+        blk[n++] = MEM(a);
+        total += MEM(a);
+    }
+    sei(old);
+    *free_kb = total / 1024;
+    for (int i = 0; i < n; i++) *largest_kb = MAX(*largest_kb, (int) blk[i] / 1024);
+
+    for (int k = 0; k < n_need; k++)
+    {
+        uint32_t want = (need[k] + 8 + 7) & ~7;
+        int i;
+        for (i = 0; i < n && blk[i] < want; i++);
+        if (i == n) return 0;
+        blk[i] -= want;
+    }
+    return 1;
+}
+
+static int mlv_play_stacks_msg(const uint32_t *need, int n_need)
+{
+    int free_kb, largest_kb;
+    if (mlv_play_stacks_fit(need, n_need, &free_kb, &largest_kb)) return 1;
+    NotifyBox(6000, "Not enough task memory to play\n(%d kB free, largest %d kB):\nunload some modules", free_kb, largest_kb);
+    printf("mlv_play: task stacks don't fit, %d kB free, largest %d kB\n", free_kb, largest_kb);
+    return 0;
+}
+
+/* M6II PLAY mode: CRX clips through the LiveView player's pipeline
+ * (reader / padder tasks, decode on cpu 1) with play_dev developing and
+ * drawing each frame; mlv_play's OSD, pause and playlist stay in charge.
+ * LV_PLAY_* (< LV_PLAY_ERROR: not this clip, use the reader below) */
+static struct lv_play_ctl mlv_play_pd_ctl;
+static volatile int mlv_play_pd_done, mlv_play_pd_ret, mlv_play_pd_running;
+static const char *mlv_play_pd_name;
+
+/* M6II 1.1.1: when PLAY playback stops moving (no frame decoded, no seek
+ * finished, for MLV_PLAY_HANG_MS while playing or with a seek pending),
+ * ML/LOGS/PLAYHANG.TXT gets the player's state, the last seeks and every
+ * task's saved stack (DryOS task table at *0x40F8, 199 slots of 0x5C:
+ * +0x1C stack, +0x20 size, +0x24 name, +0x54 saved sp; free slots listed
+ * from 0x40FC), twice 3 s apart, to see where each one waits.  The text
+ * is built in RAM first (mlv_play_hang_buf). */
+#define MLV_PLAY_HANG_MS 8000
+#define MLV_PLAY_SEEK_LOG 32
+static struct { uint32_t ms; int from, to, frames; } mlv_play_seek_log[MLV_PLAY_SEEK_LOG];
+static int mlv_play_seek_log_n;
+char *mlv_play_hang_buf;
+int mlv_play_hang_len;
+
+static void mlv_play_seek_note(int from, int to)
+{
+    int i = mlv_play_seek_log_n++ % MLV_PLAY_SEEK_LOG;
+    mlv_play_seek_log[i].ms = get_ms_clock();
+    mlv_play_seek_log[i].from = from;
+    mlv_play_seek_log[i].to = to;
+    mlv_play_seek_log[i].frames = mlv_play_pd_ctl.frames;
+}
+
+#define MLV_PLAY_HANG_MAX 0x10000
+static void mlv_play_hang_snap(int k)
+{
+    char *b = mlv_play_hang_buf;
+    int n = mlv_play_hang_len, max = MLV_PLAY_HANG_MAX;
+    struct lv_play_ctl *c = &mlv_play_pd_ctl;
+    #define HP(...) do { if (n < max) n += snprintf(b + n, max - n, __VA_ARGS__); } while (0)
+    HP("== snapshot %d at %d ms\n", k, get_ms_clock());
+    HP("ctl: frames %d pos %d total %d seek %d seek_frame %d pause %d stop %d msg '%s'\n",
+       c->frames, c->pos, c->total, c->seek, c->seek_frame, c->pause, c->stop, c->msg);
+    HP("module: mlv_play_hang_snap %x\n", (uint32_t) &mlv_play_hang_snap);
+    if (k == 0)
+    {
+        HP("seeks (ms, from, to, frames then):\n");
+        for (int j = MAX(0, mlv_play_seek_log_n - MLV_PLAY_SEEK_LOG); j < mlv_play_seek_log_n; j++)
+        {
+            int i = j % MLV_PLAY_SEEK_LOG;
+            HP("  %d %d %d %d\n", mlv_play_seek_log[i].ms, mlv_play_seek_log[i].from, mlv_play_seek_log[i].to, mlv_play_seek_log[i].frames);
+        }
+    }
+    uint32_t base = MEM(0x40F8), head = MEM(0x40FC), tail = MEM(0x4100);
+    static uint32_t free_slot[200];
+    int nf = 0;
+    for (uint32_t a = head; a && nf < 200; a = MEM(a + 4))
+    {
+        free_slot[nf++] = a;
+        if (a == tail) break;
+    }
+    HP("tasks (slot: name, words 0-22; then 32 words from the saved sp):\n");
+    for (int i = 0; i < 199; i++)
+    {
+        uint32_t t = base + i * 0x5C;
+        int is_free = 0;
+        for (int j = 0; j < nf; j++) if (free_slot[j] == t) is_free = 1;
+        uint32_t stack = MEM(t + 0x1C), size = MEM(t + 0x20), name = MEM(t + 0x24), sp = MEM(t + 0x54);
+        if (is_free || !name || !size || size > 0x100000) continue;
+        /* stack never used: the fill pattern from the bottom */
+        int unused = 0;
+        while (unused < (int) size && MEM(stack + unused) == 0x19980218) unused += 4;
+        HP("%d %s (unused %d):", i, (char *) name, unused);
+        for (int w = 0; w < 23; w++) HP(" %x", MEM(t + w * 4));
+        HP("\n ");
+        if (sp >= stack && sp + 128 <= stack + size)
+            for (int w = 0; w < 32; w++) HP(" %x", MEM(sp + w * 4));
+        HP("\n");
+    }
+    #undef HP
+    mlv_play_hang_len = n;
+}
+
+static uint32_t mlv_play_hang_t;
+static int mlv_play_hang_frames, mlv_play_hang_pos, mlv_play_hang_done;
+
+static void mlv_play_hang_reset(void)
+{
+    mlv_play_hang_frames = mlv_play_hang_pos = -1;
+    mlv_play_hang_done = 0;
+    mlv_play_seek_log_n = 0;
+}
+
+/* 1: a snapshot was written */
+static int mlv_play_hang_check(void)
+{
+    struct lv_play_ctl *c = &mlv_play_pd_ctl;
+    uint32_t now = get_ms_clock();
+    if (!is_camera("M6II", "1.1.1")) return 0;
+    if (mlv_play_hang_frames < 0 || c->frames != mlv_play_hang_frames || c->pos != mlv_play_hang_pos || (c->pause && !c->seek))
+    {
+        mlv_play_hang_frames = c->frames; mlv_play_hang_pos = c->pos; mlv_play_hang_t = now;
+        return 0;
+    }
+    if (mlv_play_hang_done || now - mlv_play_hang_t < MLV_PLAY_HANG_MS) return 0;
+    /* two tasks check (the player's loop, the OSD): one writes */
+    uint32_t old = cli();
+    int mine = !mlv_play_hang_done;
+    mlv_play_hang_done = 1;
+    sei(old);
+    if (!mine) return 0;
+    if (!mlv_play_hang_buf) mlv_play_hang_buf = malloc(MLV_PLAY_HANG_MAX);
+    if (!mlv_play_hang_buf) return 0;
+    mlv_play_hang_len = 0;
+    /* shown first: if the card is what hangs, the write below never ends */
+    NotifyBox(10000, "Playback stuck: writing PLAYHANG.TXT...");
+    mlv_play_hang_snap(0);
+    msleep(3000);
+    mlv_play_hang_snap(1);
+    FILE *f = FIO_CreateFile("ML/LOGS/PLAYHANG.TXT");
+    if (f)
+    {
+        FIO_WriteFile(f, mlv_play_hang_buf, mlv_play_hang_len);
+        FIO_CloseFile(f);
+    }
+    NotifyBox(5000, "Playback stuck: ML/LOGS/PLAYHANG.TXT %s", f ? "written" : "not written");
+    return 1;
+}
+
+static void mlv_play_pd_task(void *unused)
+{
+    mlv_play_pd_ret = lv_play_file(mlv_play_pd_name, &mlv_play_pd_ctl);
+    mlv_play_pd_done = 1;
+}
+
+/* Debug > "MLV play stress": PLAY-mode playback seeks to a random frame
+ * every MLV_PLAY_STRESS_MS, to bring the occasional freeze on quickly;
+ * the decode-only / develop-only variants (lv_play ctl->test) tell which
+ * half it comes from. Not saved: off after a restart. */
+#define MLV_PLAY_STRESS_MS 300
+static int mlv_play_stress;
+static int mlv_play_stress_runs;      /* times the clip ended and started again */
+static uint32_t mlv_play_stress_seed = 12345;
+
+static struct menu_entry mlv_play_stress_menu[] = {
+    {
+        .name       = "MLV play stress",
+        .priv       = &mlv_play_stress,
+        .max        = 6,
+        .choices    = CHOICES("OFF", "Seeks", "Seeks, decode only", "Seeks, develop only",
+                              "Seeks, reads + pad", "Seeks, reads only", "Seeks, headers only"),
+        .help       = "Seeks to a random frame every 0.3 s while playing (PLAY mode).",
+        .help2      = "Each step leaves out more: develop, decode, padding, frame data.",
+    },
+};
+
+static void mlv_play_stress_step(uint32_t *t_last, int *n)
+{
+    struct lv_play_ctl *c = &mlv_play_pd_ctl;
+    uint32_t now = get_ms_clock();
+    if (!mlv_play_stress || c->total < 2 || c->seek || now - *t_last < MLV_PLAY_STRESS_MS) return;
+    *t_last = now;
+    mlv_play_stress_seed = mlv_play_stress_seed * 1103515245 + 12345;
+    int t = (mlv_play_stress_seed >> 8) % (c->total - 1);
+    mlv_play_seek_note(c->pos, t);
+    c->seek_frame = t;
+    c->seek = 1;
+    ++*n;
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 0, 0, "stress %d: %d seeks, %d frames, run %d   ",
+               mlv_play_stress, *n, c->frames, mlv_play_stress_runs + 1);
+}
+
+static int mlv_play_developed(char *filename)
+{
+    if (!play_dev_available()) return LV_PLAY_UNSUPPORTED;
+    /* player (here), worker, reader, padder (lv_play), show, lock
+     * (play_dev), and 4 kB to spare */
+    static const uint32_t need[] = { 0x4000, 0x2000, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000 };
+    if (!mlv_play_stacks_msg(need, COUNT(need))) return LV_PLAY_ERROR;
+    static const int stress_test[] = { 0, 0, 1, 2, 1|2, 1|2|4, 1|2|4|8 };
+    uint32_t stress_t = 0;
+    int stress_n = 0;
+    mlv_play_stress_runs = 0;
+    /* stress: the clip again from the start when it ends (the fast
+     * variants get through a clip in seconds) */
+again:
+    memset(&mlv_play_pd_ctl, 0, sizeof(mlv_play_pd_ctl));
+    mlv_play_pd_ctl.test = stress_test[mlv_play_stress];
+    mlv_play_pd_name = filename;
+    mlv_play_hang_reset();
+    mlv_play_pd_done = 0;
+    mlv_play_pd_running = 1;
+    /* cpu 0: lv_play opens and reads the file in this task (M6II: card
+     * access from cpu 1 froze the camera) */
+    task_create_ex("mlv_play_pd", 0x1c, 0x4000, mlv_play_pd_task, 0, 0);
+    const char *name = strrchr(filename, '/') ? strrchr(filename, '/') + 1 : filename;
+    int n = 0;
+    while (!mlv_play_pd_done)
+    {
+        msleep(50);
+        mlv_play_pd_ctl.pause = mlv_play_paused;
+        mlv_play_hang_check();
+        mlv_play_stress_step(&stress_t, &stress_n);
+        if (mlv_play_should_stop() && !mlv_play_pd_ctl.stop)
+        {
+            mlv_play_pd_ctl.stop = 1;
+            DryosDebugMsg(0x82, 15, "PDX mlv_play: stop (gui %d)", gui_state);
+        }
+        if (mlv_play_ctl_set == 0 && mlv_play_info && mlv_play_pd_ctl.frames && ++n % 10 == 0)
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 0, 0, "%s  %d/%d  %d.%d fps  late %d/%d  rd %d dec %d wt %d dev %d    ", name,
+                       mlv_play_pd_ctl.frames, mlv_play_pd_ctl.total,
+                       mlv_play_pd_ctl.fps_x10 / 10, mlv_play_pd_ctl.fps_x10 % 10, mlv_play_pd_ctl.late, mlv_play_pd_ctl.late17,
+                       mlv_play_pd_ctl.t_read, mlv_play_pd_ctl.t_dec, mlv_play_pd_ctl.t_wait, mlv_play_pd_ctl.t_dev);
+    }
+    if ((mlv_play_pd_ret == LV_PLAY_ERROR || mlv_play_pd_ret == LV_PLAY_NO_MEMORY || mlv_play_pd_ret == LV_PLAY_BUSY)
+        && mlv_play_pd_ctl.msg[0] && !mlv_play_pd_ctl.stop)
+        NotifyBox(4000, "%s", mlv_play_pd_ctl.msg);
+    if (mlv_play_stress && mlv_play_pd_ret == 0 && !mlv_play_pd_ctl.stop && !mlv_play_should_stop())
+    {
+        mlv_play_stress_runs++;
+        goto again;
+    }
+    mlv_play_pd_running = 0;
+    return mlv_play_pd_ret;
+}
+
+/* Control set 1 (mlv_play_control_set() == 1): direct keys, no button bar.
+ *   left / right         previous / next clip (on release)
+ *   hold left / right    skip back / forward, SKIP_FRAMES every SKIP_MS
+ *   dials                scrub, SCRUB_PCT of the clip per step (which
+ *                        dial is the rear one isn't known on every model
+ *                        yet: all of them scrub for now)
+ *   SET                  play / pause
+ *   up / down            volume (no sound in mlv_play yet: shown only)
+ *   INFO                 the clip's metadata
+ * A progress bar with position and length (h:m:s) shows after a key and
+ * while paused, and hides after BAR_MS.  Seeking needs the PLAY-mode
+ * player (lv_play); the other renderer ignores it for now. */
+#define MLV_PLAY_HOLD_MS        400
+#define MLV_PLAY_SKIP_MS        150
+#define MLV_PLAY_SKIP_FRAMES    12
+#define MLV_PLAY_SCRUB_PCT      2
+#define MLV_PLAY_BAR_MS         2500
+#define MLV_PLAY_NOTE_MS        1500
+
+static int mlv_play_volume = 5;             /* 0..10 */
+
+/* relative seek in the clip playing; the target adds up while a seek is
+ * still under way (a fast turn of the dial) */
+static void mlv_play_seek_rel(int frames)
+{
+    struct lv_play_ctl *c = &mlv_play_pd_ctl;
+    if (!mlv_play_pd_running || mlv_play_pd_done) return;
+    int t = (c->seek ? c->seek_frame : c->pos) + frames;
+    if (c->total > 0) t = MIN(t, c->total - 1);
+    mlv_play_seek_note(c->seek ? c->seek_frame : c->pos, MAX(t, 0));
+    c->seek_frame = MAX(t, 0);
+    c->seek = 1;
+}
+
+/* frame shown (or being sought) and frame count of the clip playing */
+static int mlv_play_where(int *total, int *fps_x1000)
+{
+    struct lv_play_ctl *c = &mlv_play_pd_ctl;
+    *total = mlv_play_pd_running ? c->total : 0;
+    *fps_x1000 = mlv_play_pd_running ? c->fps_x1000 : 0;
+    if (!mlv_play_pd_running) return -1;
+    return c->seek ? c->seek_frame : c->pos;
+}
+
+static void mlv_play_hms(char *buf, int len, int frame, int fps_x1000)
+{
+    int s = fps_x1000 ? (int)((int64_t) frame * 1000 / fps_x1000) : 0;
+    snprintf(buf, len, "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60);
+}
+
+/* metadata of a clip, from its blocks before the first frame */
+#define MLV_PLAY_META_LINES 6
+static char mlv_play_meta[MLV_PLAY_META_LINES][64];
+static char mlv_play_meta_name[MAX_PATH];
+
+static void mlv_play_meta_read(const char *filename)
+{
+    memset(mlv_play_meta, 0, sizeof(mlv_play_meta));
+    strncpy(mlv_play_meta_name, filename, sizeof(mlv_play_meta_name) - 1);
+    const char *name = strrchr(filename, '/') ? strrchr(filename, '/') + 1 : filename;
+    snprintf(mlv_play_meta[0], 64, "%s", name);
+
+    FILE *f = FIO_OpenFile(filename, O_RDONLY);
+    if (!f) return;
+    static mlv_file_hdr_t mlvi;
+    static mlv_rawi_hdr_t rawi;
+    static mlv_expo_hdr_t expo;
+    static mlv_lens_hdr_t lens;
+    static mlv_rtci_hdr_t rtci;
+    static mlv_idnt_hdr_t idnt;
+    static mlv_wbal_hdr_t wbal;
+    memset(&rawi, 0, sizeof(rawi)); memset(&expo, 0, sizeof(expo)); memset(&lens, 0, sizeof(lens));
+    memset(&rtci, 0, sizeof(rtci)); memset(&idnt, 0, sizeof(idnt)); memset(&wbal, 0, sizeof(wbal));
+    if (FIO_ReadFile(f, &mlvi, sizeof(mlvi)) != sizeof(mlvi) || memcmp(mlvi.fileMagic, "MLVI", 4))
+    {
+        FIO_CloseFile(f);
+        return;
+    }
+    struct { const char *type; void *dst; int size; } want[] = {
+        { "RAWI", &rawi, sizeof(rawi) }, { "EXPO", &expo, sizeof(expo) }, { "LENS", &lens, sizeof(lens) },
+        { "RTCI", &rtci, sizeof(rtci) }, { "IDNT", &idnt, sizeof(idnt) }, { "WBAL", &wbal, sizeof(wbal) },
+    };
+    uint32_t pos = mlvi.blockSize;
+    for (int guard = 0; guard < 200; guard++)
+    {
+        mlv_hdr_t h;
+        FIO_SeekSkipFile(f, pos, SEEK_SET);
+        if (FIO_ReadFile(f, &h, sizeof(h)) != sizeof(h) || h.blockSize < sizeof(h)) break;
+        if (!memcmp(h.blockType, "VIDF", 4)) break;
+        for (int i = 0; i < COUNT(want); i++)
+            if (!memcmp(h.blockType, want[i].type, 4) && h.blockSize >= (uint32_t) want[i].size)
+            {
+                FIO_SeekSkipFile(f, pos, SEEK_SET);
+                FIO_ReadFile(f, want[i].dst, want[i].size);
+            }
+        pos += h.blockSize;
+    }
+    FIO_CloseFile(f);
+
+    int fps_x1000 = mlvi.sourceFpsDenom ? (int)((uint64_t) mlvi.sourceFpsNom * 1000 / mlvi.sourceFpsDenom) : 0;
+    char len[16];
+    mlv_play_hms(len, sizeof(len), mlvi.videoFrameCount, fps_x1000);
+    const char *codec = (mlvi.videoClass & MLV_VIDEO_CLASS_FLAG_CRX_FULL) ? "CRX 1:1"
+                      : (mlvi.videoClass & MLV_VIDEO_CLASS_FLAG_CRX) ? "CRX"
+                      : (mlvi.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? "LJ92" : "uncompressed";
+    snprintf(mlv_play_meta[1], 64, "%dx%d  %d-bit %s  %d.%03d fps  %d frames  %s",
+             rawi.xRes, rawi.yRes, rawi.raw_info.bits_per_pixel, codec,
+             fps_x1000 / 1000, fps_x1000 % 1000, mlvi.videoFrameCount, len);
+    if (rtci.blockType[0])
+        snprintf(mlv_play_meta[2], 64, "%s  %04d-%02d-%02d %02d:%02d:%02d", idnt.blockType[0] ? (char *) idnt.cameraName : "",
+                 rtci.tm_year + 1900, rtci.tm_mon + 1, rtci.tm_mday, rtci.tm_hour, rtci.tm_min, rtci.tm_sec);
+    if (expo.blockType[0])
+    {
+        int us = (int) expo.shutterValue;
+        snprintf(mlv_play_meta[3], 64, "ISO %d  1/%d s", expo.isoValue, us ? (1000000 + us / 2) / us : 0);
+    }
+    if (lens.blockType[0])
+        snprintf(mlv_play_meta[4], 64, "f/%d.%d  %d mm  %s", lens.aperture / 100, lens.aperture % 100 / 10,
+                 lens.focalLength, (char *) lens.lensName);
+    if (wbal.blockType[0])
+    {
+        if (wbal.wb_mode == 9) snprintf(mlv_play_meta[5], 64, "WB %d K", wbal.kelvin);
+        else snprintf(mlv_play_meta[5], 64, "WB mode %d", wbal.wb_mode);
+    }
+}
+
+/* Set 1 draws on opaque boxes (COLOR_BG, 50 % black), so a redraw covers
+ * the old text; hiding clears the RGBA layer (see rgba_buffer_clear) and
+ * redraws what stays.  Below the metadata, while a clip plays in PLAY
+ * mode: the player's rate and frame times (redrawn on their own) */
+#define MLV_PLAY_STATS_LINES 2
+static int mlv_play_stats_y = -1;
+
+static void mlv_play_stats_draw(void)
+{
+    if (mlv_play_stats_y < 0) return;
+    int h = fontspec_height(FONT_MED) + 2;
+    struct lv_play_ctl *c = &mlv_play_pd_ctl;
+    bmp_fill(COLOR_BG, 0, mlv_play_stats_y, 720, h * MLV_PLAY_STATS_LINES);
+    if (!mlv_play_pd_running || mlv_play_pd_done || !c->frames) return;
+    char rate[16] = "paused";
+    if (!mlv_play_paused) snprintf(rate, sizeof(rate), "%d.%d fps", c->fps_x10 / 10, c->fps_x10 % 10);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 8, mlv_play_stats_y,
+               "%s  late %d (>17 ms %d) of %d frames", rate, c->late, c->late17, c->frames);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 8, mlv_play_stats_y + h,
+               "read %d  decode %d  wait %d  develop %d ms", c->t_read, c->t_dec, c->t_wait, c->t_dev);
+}
+
+static void mlv_play_meta_draw(int show)
+{
+    int h = fontspec_height(FONT_MED) + 2;
+    int box = h * (MLV_PLAY_META_LINES + MLV_PLAY_STATS_LINES) + 4;
+    mlv_play_stats_y = -1;
+    if (!show)
+    {
+        bmp_fill(COLOR_EMPTY, 0, 0, 720, box);
+        return;
+    }
+    int y = 2;
+    for (int i = 0; i < MLV_PLAY_META_LINES; i++)
+        if (mlv_play_meta[i][0]) y += h;
+    int playing = mlv_play_pd_running && !mlv_play_pd_done;
+    bmp_fill(COLOR_BG, 0, 0, 720, y + (playing ? h * MLV_PLAY_STATS_LINES : 0) + 2);
+    y = 2;
+    for (int i = 0; i < MLV_PLAY_META_LINES; i++)
+    {
+        if (!mlv_play_meta[i][0]) continue;
+        bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 8, y, "%s", mlv_play_meta[i]);
+        y += h;
+    }
+    if (playing)
+    {
+        mlv_play_stats_y = y;
+        mlv_play_stats_draw();
+    }
+}
+
+/* position, length and bar at the bottom; note: a short message on the right */
+static void mlv_play_bar_draw(int show, const char *note)
+{
+    int fh = fontspec_height(FONT_MED);
+    int y_bar = os.y_max - 18, y_text = y_bar - fh - 6;
+    int x0 = 20, bw = 680;
+    if (!show)
+    {
+        bmp_fill(COLOR_EMPTY, 0, y_text - 2, 720, y_bar + 10 - (y_text - 2));
+        return;
+    }
+    int total, fps_x1000;
+    int pos = mlv_play_where(&total, &fps_x1000);
+    char p[16], l[16];
+    if (pos < 0) { pos = 0; total = 0; }
+    mlv_play_hms(p, sizeof(p), pos, fps_x1000);
+    mlv_play_hms(l, sizeof(l), total, fps_x1000);
+    bmp_fill(COLOR_BG, 0, y_text - 2, 720, y_bar + 10 - (y_text - 2));
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), x0, y_text, total > 0 ? "%s / %s%s" : "%s%s",
+               p, total > 0 ? l : "", mlv_play_paused ? "  paused" : "");
+    if (note && note[0])
+    {
+        int w = bmp_string_width(FONT_MED, note);
+        bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), x0 + bw - w, y_text, "%s", note);
+    }
+    int done = total > 1 ? (int)((int64_t) bw * pos / (total - 1)) : 0;
+    bmp_fill(COLOR_WHITE, x0, y_bar, MIN(done, bw), 6);
+    if (done < bw) bmp_fill(COLOR_GRAY(40), x0 + done, y_bar, bw - done, 6);
+}
+
+static void mlv_play_osd_task_set1(void *priv)
+{
+    mlv_play_paused = 0;
+    int hold_key = 0, skipping = 0, meta = 0, bar = 0;
+    uint32_t now = get_ms_clock(), hold_t0 = 0, last_skip = 0, last_draw = 0, last_stats = 0;
+    uint32_t bar_until = now + MLV_PLAY_BAR_MS, note_until = 0;
+    char note[32] = "";
+
+    TASK_LOOP
+    {
+        uint32_t key = 0;
+        int got = !msg_queue_receive(mlv_play_queue_osd, &key, 50);
+        if (mlv_play_render_abort) break;
+        if (mlv_play_pd_running && !mlv_play_pd_done) mlv_play_hang_check();
+        now = get_ms_clock();
+
+        int released = 0, erase = 0;
+        if (got)
+        {
+            bar_until = now + MLV_PLAY_BAR_MS;
+            switch (key)
+            {
+                case MODULE_KEY_PRESS_SET:
+                case MODULE_KEY_JOY_CENTER:
+                    mlv_play_paused = !mlv_play_paused;
+                    break;
+
+                case MODULE_KEY_PRESS_LEFT:
+                case MODULE_KEY_PRESS_RIGHT:
+                    /* repeats while held (where a model sends them) ignored */
+                    if (!hold_key) { hold_key = key; hold_t0 = now; skipping = 0; }
+                    break;
+
+                case MODULE_KEY_UNPRESS_LEFT:
+                case MODULE_KEY_UNPRESS_RIGHT:
+                case MODULE_KEY_UNPRESS_UDLR:
+                    released = 1;
+                    break;
+
+                case MODULE_KEY_PRESS_UP:
+                case MODULE_KEY_PRESS_DOWN:
+                case MODULE_KEY_TRASH:          /* M6II: DOWN is Erase */
+                    mlv_play_volume = COERCE(mlv_play_volume + (key == MODULE_KEY_PRESS_UP ? 1 : -1), 0, 10);
+                    snprintf(note, sizeof(note), "volume %d (no sound yet)", mlv_play_volume);
+                    note_until = now + MLV_PLAY_NOTE_MS;
+                    break;
+
+                case MODULE_KEY_WHEEL_LEFT:  case MODULE_KEY_WHEEL_UP:
+                case MODULE_KEY_MAIN_DIAL_LEFT: case MODULE_KEY_DIAL3_LEFT: case MODULE_KEY_DIAL4_LEFT:
+                case MODULE_KEY_WHEEL_RIGHT: case MODULE_KEY_WHEEL_DOWN:
+                case MODULE_KEY_MAIN_DIAL_RIGHT: case MODULE_KEY_DIAL3_RIGHT: case MODULE_KEY_DIAL4_RIGHT:
+                {
+                    int fwd = key == MODULE_KEY_WHEEL_RIGHT || key == MODULE_KEY_WHEEL_DOWN || key == MODULE_KEY_MAIN_DIAL_RIGHT
+                           || key == MODULE_KEY_DIAL3_RIGHT || key == MODULE_KEY_DIAL4_RIGHT;
+                    int total, fps;
+                    mlv_play_where(&total, &fps);
+                    int step = MAX(total * MLV_PLAY_SCRUB_PCT / 100, 1);
+                    mlv_play_seek_rel(fwd ? step : -step);
+                    break;
+                }
+
+                case MODULE_KEY_INFO:
+                    meta = !meta;
+                    if (meta && strcmp(mlv_play_meta_name, mlv_play_current_filename))
+                        mlv_play_meta_read(mlv_play_current_filename);
+                    if (meta) mlv_play_meta_draw(1);
+                    else erase = 1;
+                    break;
+            }
+        }
+
+        /* left / right: a short press changes clip at its release, a hold
+         * skips until then; the key state where the model has it, else
+         * the release event */
+        if (hold_key)
+        {
+            int held = module_key_held(hold_key);
+            if (held == 0 || (held < 0 && now - hold_t0 > 30000)) released = 1;
+            if (released)
+            {
+                if (!skipping)
+                {
+                    if (hold_key == MODULE_KEY_PRESS_LEFT) mlv_play_prev();
+                    else mlv_play_next();
+                    if (meta) erase = 1;
+                    meta = 0;
+                }
+                hold_key = 0;
+                skipping = 0;
+                bar_until = now + MLV_PLAY_BAR_MS;
+            }
+            else if (now - hold_t0 >= MLV_PLAY_HOLD_MS && now - last_skip >= MLV_PLAY_SKIP_MS)
+            {
+                skipping = 1;
+                last_skip = now;
+                mlv_play_seek_rel(hold_key == MODULE_KEY_PRESS_LEFT ? -MLV_PLAY_SKIP_FRAMES : MLV_PLAY_SKIP_FRAMES);
+                snprintf(note, sizeof(note), hold_key == MODULE_KEY_PRESS_LEFT ? "<<" : ">>");
+                note_until = now + MLV_PLAY_SKIP_MS * 2;
+                bar_until = now + MLV_PLAY_BAR_MS;
+            }
+        }
+
+        if (note[0] && (int32_t)(now - note_until) > 0) { note[0] = 0; last_draw = 0; }
+
+        /* drawn every 250 ms while shown (the position moves); hiding the
+         * bar or the panel clears the layer and redraws the other */
+        int show = mlv_play_paused || (int32_t)(bar_until - now) > 0;
+        if (!show && bar) erase = 1;
+        if (erase)
+        {
+            if (!show) mlv_play_bar_draw(0, 0);
+            if (!meta) mlv_play_meta_draw(0);
+            rgba_buffer_clear();
+            bmp_fill(COLOR_EMPTY, 0, 0, 1, 1);  /* asks for a refresh: the clear shown */
+            if (meta) mlv_play_meta_draw(1);
+            last_draw = 0;
+        }
+        if (show && (got || erase || now - last_draw >= 250 || !bar))
+        {
+            mlv_play_bar_draw(1, note);
+            last_draw = now;
+        }
+        if (meta && now - last_stats >= 500)
+        {
+            mlv_play_stats_draw();
+            last_stats = now;
+        }
+        bar = show;
+    }
+    mlv_play_bar_draw(0, 0);
+    mlv_play_meta_draw(0);
+    rgba_buffer_clear();
+    bmp_fill(COLOR_EMPTY, 0, 0, 1, 1);
+}
+
 static void mlv_play(char *filename, FILE **chunk_files, uint32_t chunk_count)
 {
     mlv_play_stopfile = 0;
     
+    if (mlv_play_is_mlv(chunk_files[0]) && mlv_play_developed(filename) >= LV_PLAY_ERROR)
+    {
+        return;
+    }
+
     if(mlv_play_is_mlv(chunk_files[0]))
     {
         mlv_play_mlv(filename, chunk_files, chunk_count);
@@ -2637,6 +3389,12 @@ static void mlv_play_leave_playback()
     {
         info_led_blink(1, 100, 100);
     }
+
+    /* M6II: the developer off once nothing draws with it any more (the
+     * render task and the PLAY-mode player have both stopped) */
+    DryosDebugMsg(0x82, 15, "PDX mlv_play: leave_playback, render stopped");
+    play_dev_end();
+    DryosDebugMsg(0x82, 15, "PDX mlv_play: play_dev_end done");
     
     /* clean up buffers - free memories and all buffers */
     while(1)
@@ -2671,7 +3429,10 @@ static void mlv_play_enter_playback()
     mlv_play_render_abort = 0;
     mlv_play_rendering = 1;
     task_create("mlv_play_render", 0x1d, 0x4000, mlv_play_render_task, NULL);
-    task_create("mlv_play_osd_task", 0x15, 0x4000, mlv_play_osd_task, 0);
+    if (mlv_play_ctl_set == 1)
+        task_create("mlv_play_osd_task", 0x15, 0x2000, mlv_play_osd_task_set1, 0);
+    else
+        task_create("mlv_play_osd_task", 0x15, 0x4000, mlv_play_osd_task, 0);
     
     mlv_play_zoom = 0;
     mlv_play_zoom_x_pct = 0;
@@ -2696,6 +3457,61 @@ static void mlv_play_enter_playback()
 }
 
 static struct semaphore * mlv_play_sem = 0;
+
+/* Playback in movie LiveView, through the developer (M6II CRX clips): no
+ * PLAY mode, no playlist or OSD yet.  SET pauses, any other key stops. */
+static struct lv_play_ctl mlv_play_lv_ctl;
+static volatile int mlv_play_lv_active, mlv_play_lv_done, mlv_play_lv_ret;
+static const char *mlv_play_lv_name;
+
+static void mlv_play_lv_task(void *unused)
+{
+    mlv_play_lv_ret = lv_play_file(mlv_play_lv_name, &mlv_play_lv_ctl);
+    mlv_play_lv_done = 1;
+}
+
+/* LV_PLAY_* (< LV_PLAY_ERROR: nothing shown, use Canon's PLAY mode) */
+static int mlv_play_in_lv(const char *filename)
+{
+    if (!lv || !is_movie_mode())
+        return LV_PLAY_NO_LV;
+
+    for (int i = 0; i < 50 && gui_menu_shown(); i++) msleep(100);
+    memset(&mlv_play_lv_ctl, 0, sizeof(mlv_play_lv_ctl));
+    mlv_play_lv_name = filename;
+    mlv_play_lv_done = 0;
+    mlv_play_lv_active = 1;
+    /* on cpu 1, as the player's reader and padder: core 0 is busy for the
+     * whole of each card read */
+    task_create_ex("mlv_play_lv", 0x1c, 0x4000, mlv_play_lv_task, 0, 0);   /* cpu 0: opens and reads the file (M6II: card access from cpu 1 froze the camera) */
+
+    const char *name = strrchr(filename, '/') ? strrchr(filename, '/') + 1 : filename;
+    int shown = 0;
+    while (!mlv_play_lv_done)
+    {
+        msleep(250);
+        if (ml_shutdown_requested) mlv_play_lv_ctl.stop = 1;
+        if (mlv_play_lv_ctl.frames)
+        {
+            int f = mlv_play_lv_ctl.frames;
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG_DARK), 20, 30,
+                       "%s  %d/%d  %d.%d fps (LV %d.%d)  %s     ", name, f, mlv_play_lv_ctl.total,
+                       mlv_play_lv_ctl.fps_x10 / 10, mlv_play_lv_ctl.fps_x10 % 10,
+                       mlv_play_lv_ctl.dev_fps_x10 / 10, mlv_play_lv_ctl.dev_fps_x10 % 10,
+                       mlv_play_lv_ctl.pause ? "PAUSED (SET)" : "SET: pause, other keys: stop");
+            shown = 1;
+        }
+    }
+    mlv_play_lv_active = 0;
+    if (shown) clrscr();
+
+    int r = mlv_play_lv_ret;
+    /* (an unsupported clip, or no player in this build: msg empty) */
+    if (mlv_play_lv_ctl.msg[0] && r != LV_PLAY_NO_LV)
+        NotifyBox(4000, "LV playback: %s", mlv_play_lv_ctl.msg);
+    return r;
+}
+
 
 static void mlv_play_task(void *priv)
 {
@@ -2727,6 +3543,23 @@ static void mlv_play_task(void *priv)
         {
             filename = raw_movie_filename;
         }
+    }
+
+    /* M6II, movie LiveView, CRX clip: play through the developer; else
+     * (or if that can't show this clip) Canon's PLAY mode as usual */
+    if (filename && !play_dev_available() && mlv_play_in_lv(filename) >= LV_PLAY_ERROR)
+    {
+        give_semaphore(mlv_play_sem);
+        return;
+    }
+
+    /* M6II: room for the render and OSD tasks (the player's are checked
+     * when it starts), or a message instead of ERR70 */
+    static const uint32_t need[] = { 0x4000, 0x4000 };
+    if (play_dev_available() && !mlv_play_stacks_msg(need, COUNT(need)))
+    {
+        give_semaphore(mlv_play_sem);
+        return;
     }
 
     /* get into Canon's PLAY mode */
@@ -2878,6 +3711,58 @@ FILETYPE_HANDLER(mlv_play_filehandler)
 
 static unsigned int mlv_play_keypress_cbr(unsigned int key)
 {
+    if (mlv_play_lv_active)
+    {
+        switch (key)
+        {
+            case 0:
+            case MODULE_KEY_UNPRESS_SET:
+            case MODULE_KEY_UNPRESS_UDLR:
+            case MODULE_KEY_UNPRESS_DP:
+            case MODULE_KEY_UNPRESS_HALFSHUTTER:
+            case MODULE_KEY_UNPRESS_FULLSHUTTER:
+                return 0;
+            case MODULE_KEY_PRESS_SET:
+            case MODULE_KEY_JOY_CENTER:
+                mlv_play_lv_ctl.pause = !mlv_play_lv_ctl.pause;
+                return 0;
+            default:
+                mlv_play_lv_ctl.stop = 1;
+                return 0;
+        }
+    }
+
+    if (mlv_play_rendering && mlv_play_ctl_set == 1)
+    {
+        switch (key)
+        {
+            case 0:
+            case MODULE_KEY_UNPRESS_SET:
+            case MODULE_KEY_UNPRESS_UP:
+            case MODULE_KEY_UNPRESS_DOWN:
+            case MODULE_KEY_UNPRESS_ERASE:
+                return 0;
+
+            case MODULE_KEY_PRESS_SET:      case MODULE_KEY_JOY_CENTER:
+            case MODULE_KEY_PRESS_LEFT:     case MODULE_KEY_PRESS_RIGHT:
+            case MODULE_KEY_UNPRESS_LEFT:   case MODULE_KEY_UNPRESS_RIGHT:   case MODULE_KEY_UNPRESS_UDLR:
+            case MODULE_KEY_PRESS_UP:       case MODULE_KEY_PRESS_DOWN:      case MODULE_KEY_TRASH:
+            case MODULE_KEY_WHEEL_UP:       case MODULE_KEY_WHEEL_DOWN:
+            case MODULE_KEY_WHEEL_LEFT:     case MODULE_KEY_WHEEL_RIGHT:
+            case MODULE_KEY_MAIN_DIAL_LEFT: case MODULE_KEY_MAIN_DIAL_RIGHT:
+            case MODULE_KEY_DIAL3_LEFT:     case MODULE_KEY_DIAL3_RIGHT:
+            case MODULE_KEY_DIAL4_LEFT:     case MODULE_KEY_DIAL4_RIGHT:
+            case MODULE_KEY_INFO:
+                msg_queue_post(mlv_play_queue_osd, (uint32_t) key);
+                return 0;
+
+            /* any other key (PLAY, MENU, shutter...) ends playback */
+            default:
+                mlv_play_render_abort = 1;
+                return 0;
+        }
+    }
+
     if (mlv_play_rendering)
     {
         switch(key)
@@ -2966,6 +3851,8 @@ static unsigned int mlv_play_keypress_cbr(unsigned int key)
 
 static unsigned int mlv_play_init()
 {
+    mlv_play_ctl_set = mlv_play_control_set();
+
     /* setup log file */
     mlv_play_trace_ctx = trace_start("mlv_play", "mlv_play.log");
     trace_set_flushrate(mlv_play_trace_ctx, 500);
@@ -2984,6 +3871,7 @@ static unsigned int mlv_play_init()
     fileman_register_type("MLV", "MLV Video", mlv_play_filehandler);
     
     mlv_play_sem = create_named_semaphore("mlv_play_running", SEM_CREATE_UNLOCKED);
+    if (is_camera("M6II", "1.1.1")) menu_add("Debug", mlv_play_stress_menu, COUNT(mlv_play_stress_menu));
     
     return 0;
 }

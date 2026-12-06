@@ -1266,6 +1266,18 @@ int FAST module_exec_cbr(unsigned int type)
 #if !defined(BGMT_UNPRESS_ERASE)
 #define BGMT_UNPRESS_ERASE -1
 #endif
+#if !defined(BGMT_UNPRESS_LEFT)
+#define BGMT_UNPRESS_LEFT -1
+#endif
+#if !defined(BGMT_UNPRESS_RIGHT)
+#define BGMT_UNPRESS_RIGHT -1
+#endif
+#if !defined(BGMT_UNPRESS_UP)
+#define BGMT_UNPRESS_UP -1
+#endif
+#if !defined(BGMT_UNPRESS_DOWN)
+#define BGMT_UNPRESS_DOWN -1
+#endif
 int module_translate_key(int key, int dest)
 {
     #ifdef BGMT_IS_CUSTOM_REC
@@ -1322,6 +1334,10 @@ int module_translate_key(int key, int dest)
     MODULE_TRANSLATE_KEY(BGMT_PRESS_DOWN_LEFT      , MODULE_KEY_PRESS_DOWN_LEFT      , dest);
     MODULE_TRANSLATE_KEY(BGMT_PRESS_DOWN           , MODULE_KEY_PRESS_DOWN           , dest);
     MODULE_TRANSLATE_KEY(BGMT_UNPRESS_UDLR         , MODULE_KEY_UNPRESS_UDLR         , dest);
+    MODULE_TRANSLATE_KEY(BGMT_UNPRESS_LEFT         , MODULE_KEY_UNPRESS_LEFT         , dest);
+    MODULE_TRANSLATE_KEY(BGMT_UNPRESS_RIGHT        , MODULE_KEY_UNPRESS_RIGHT        , dest);
+    MODULE_TRANSLATE_KEY(BGMT_UNPRESS_UP           , MODULE_KEY_UNPRESS_UP           , dest);
+    MODULE_TRANSLATE_KEY(BGMT_UNPRESS_DOWN         , MODULE_KEY_UNPRESS_DOWN         , dest);
     MODULE_TRANSLATE_KEY(BGMT_PRESS_HALFSHUTTER    , MODULE_KEY_PRESS_HALFSHUTTER    , dest);
     MODULE_TRANSLATE_KEY(BGMT_UNPRESS_HALFSHUTTER  , MODULE_KEY_UNPRESS_HALFSHUTTER  , dest);
     MODULE_TRANSLATE_KEY(BGMT_PRESS_FULLSHUTTER    , MODULE_KEY_PRESS_FULLSHUTTER    , dest);
@@ -1340,6 +1356,24 @@ int module_translate_key(int key, int dest)
     return 0;
 }
 #undef MODULE_TRANSLATE_KEY
+
+/* the platform's key state, by BGMT code (M6II: physw.c); -1 = unknown */
+int __attribute__((weak)) platform_key_held(int bgmt) { return -1; }
+
+int module_key_held(int module_key)
+{
+    int bgmt = module_translate_key(module_key, MODULE_KEY_CANON);
+    return bgmt && bgmt != -1 ? platform_key_held(bgmt) : -1;
+}
+
+int mlv_play_control_set(void)
+{
+#if defined(MLV_PLAY_CONTROL_SET_1)
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 int module_send_keypress(int module_key)
 {

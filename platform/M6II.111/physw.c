@@ -63,6 +63,19 @@ int m6ii_physw_pressed(uint32_t id)
     return (physw_down_mask[id / 32] >> (id % 32)) & 1;
 }
 
+/* module_key_held (module.c): the keys a playback module holds down.
+ * Canon sends no release for LEFT / DOWN in shooting mode; the switch
+ * state here is right in every mode. */
+int platform_key_held(int bgmt)
+{
+    /* BGMT_PRESS_RIGHT, LEFT, UP, DOWN are 0x3B..0x41, odd */
+    static const uint8_t ui_id[4] = { 9, 8, 6, 7 };
+    if (bgmt == BGMT_PRESS_SET) return m6ii_physw_pressed(0xA);
+    if (bgmt >= BGMT_PRESS_RIGHT && bgmt <= BGMT_PRESS_DOWN && (bgmt & 1))
+        return m6ii_physw_pressed(ui_id[(bgmt - BGMT_PRESS_RIGHT) / 2]);
+    return -1;
+}
+
 static volatile int down_held = 0;      /* press held back from Canon */
 static volatile int down_long = 0;      /* long press fired */
 static volatile int down_seq = 0;

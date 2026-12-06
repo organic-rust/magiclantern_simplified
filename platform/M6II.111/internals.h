@@ -109,3 +109,8 @@
  * drawn straight into ML's RGBA layer (bmp.c leaves the box alone) */
 #define CONFIG_RGBA_OVERLAY_HOLE
 #define CONFIG_DEV_YUV_MAGIC_ZOOM
+
+/* mlv_play: direct playback keys (left / right clip, hold to skip, rear
+ * dial scrubs, SET pause, up / down volume, INFO metadata); module.c,
+ * mlv_play_control_set */
+#define MLV_PLAY_CONTROL_SET_1
