@@ -31,8 +31,31 @@ volatile uint32_t m6ii_dev_frames;
 volatile uint32_t m6ii_dev_last[5];      /* the whole struct, for probing */
 int m6ii_dev_hook_state;                 /* 1 installed, -1 literal unexpected */
 
+/* playback test (pb_dev_test.c): when set, the developer reads its raw
+ * input from here instead of Mem1 (p[0], ch 48's base address) */
+volatile uint32_t m6ii_dev_src_override = 0;
+volatile uint32_t m6ii_dev_src_live = 0;     /* the last p[0] from Canon */
+
+/* SAP develop test (sap_conv_test.c): called on a copy of p before each
+ * developer start, so it can change p[0] and ch 48's set-up in the same
+ * frame */
+void (*volatile m6ii_dev_pre_cb)(uint32_t *p) = 0;
+
 static void dev_start_hook(uint32_t *p)
 {
+    uint32_t q[5];
+    if (p)
+    {
+        m6ii_dev_src_live = p[0];
+        void (*cb)(uint32_t *) = m6ii_dev_pre_cb;
+        if (m6ii_dev_src_override || cb)
+        {
+            for (int i = 0; i < 5; i++) q[i] = p[i];
+            if (m6ii_dev_src_override) q[0] = m6ii_dev_src_override;
+            if (cb) cb(q);
+            p = q;
+        }
+    }
     if (p)
     {
         uint32_t n = m6ii_dev_frames + 1;

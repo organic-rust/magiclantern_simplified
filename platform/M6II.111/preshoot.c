@@ -302,8 +302,7 @@ void preshoot_movie_disable(void)
         MEM(CH1_XB_REG) = CANON_XB;
         ps_movie_wrote = 0;
     }
-    printf("preshoot: %d encodes started, %d frames skipped (encoder busy), %d failed, "
-           "%d at another depth, %d depth resets\n",
+    printf("preshoot: %d started, %d skipped (busy), %d failed, %d other depth, %d resets\n",
            ps_movie_started, ps_movie_skipped, ps_movie_failed, ps_movie_wrong_depth, ps_movie_resets);
 }
 

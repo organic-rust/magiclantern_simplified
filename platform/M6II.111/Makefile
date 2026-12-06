@@ -30,6 +30,12 @@ ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/preshoot.o
 ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/lv_mode.o
 ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/dev_yuv.o
 ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/physw.o
+# Playback: lv_play.o plays CRX clips through movie LiveView's developer
+# for mlv_play; play_dev.o does the same in Canon's PLAY mode; sap16.o is
+# the SAP 16-bit conversion they use.
+ML_SRC_EXTRA_OBJS += $(BUILD_DIR)/lv_play.o \
+	$(BUILD_DIR)/sap16.o \
+	$(BUILD_DIR)/play_dev.o
 
 include ../Makefile
 .DEFAULT_GOAL := $(BUILD_DIR)/cam_complete

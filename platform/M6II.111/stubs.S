@@ -38,6 +38,10 @@ THUMB_FN(0xe028bcfc, create_init_task)
 THUMB_FN(0xe0599200, dcache_clean)
 THUMB_FN(0xe005e63c, dcache_clean_multicore)
 THUMB_FN(0xe05992d4, icache_invalidate)
+/* next to dcache_clean (DCCMVAC loop): the same loop with DCIMVAC
+ * (c7, c6, 1) and DCCIMVAC (c7, c14, 1); (addr, size), 32-byte lines */
+THUMB_FN(0xe0599198, dcache_invalidate_range)
+THUMB_FN(0xe0599264, dcache_clean_invalidate_range)
 THUMB_FN(0xe0040236, init_task)
 
 // Not really startup, but used by MMU remap stuff during startup,
