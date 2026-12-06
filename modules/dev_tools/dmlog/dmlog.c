@@ -1447,6 +1447,14 @@ static void *meta_prop_handler(unsigned prop, void *priv, void *buf, unsigned le
     return PROP_CLEANUP_M6II(prop_token, prop);
 }
 
+/* Log properties: the metadata properties' values (MLV metadata work).
+ * Off by default: starting the log froze at this step on 2026-12-05. */
+static CONFIG_INT("dmlog.props", log_props, 0);
+/* log buffer: up to 8 MB (as much as malloc gives), or capped, to leave
+ * Canon's heap room for playback's tasks (ERR70 KerTask.c:209 when dmlog
+ * and PLAY-mode playback ran together) */
+static CONFIG_INT("dmlog.size", log_size_sel, 0);
+
 static void register_meta_props()
 {
     if (props_registered)
@@ -1806,7 +1814,7 @@ static int start_logging()
     if (!log_buf)
     {
         /* as much as we can get, up to 8 MB */
-        for (log_size = 8 << 20; log_size >= (512 << 10); log_size /= 2)
+        for (log_size = (8 << 20) >> (log_size_sel ? log_size_sel + 1 : 0); log_size >= (512 << 10); log_size /= 2)
         {
             log_buf = malloc(log_size);
             if (log_buf)
@@ -1881,8 +1889,11 @@ static int start_logging()
     /* is_logging is set by the caller after we return; values delivered
      * during registration must be logged, so set it here already */
     is_logging = 1;
-    step("registering properties");
-    register_meta_props();
+    if (log_props)
+    {
+        step("registering properties");
+        register_meta_props();
+    }
     step("running");
     return 1;
 }
@@ -3044,6 +3055,21 @@ static struct menu_entry dmlog_menu[] =
         .help2  = "For freezes: the last save before the battery pull shows what led up to it.",
     },
     {
+        .name   = "Log size",
+        .priv   = &log_size_sel,
+        .max    = 3,
+        .choices = CHOICES("up to 8 MB", "2 MB", "1 MB", "512 kB"),
+        .help   = "Memory for the log. Small sizes leave room for other tasks (playback).",
+        .help2  = "Applies when logging starts after a restart (the buffer is kept once made).",
+    },
+    {
+        .name   = "Log properties",
+        .priv   = &log_props,
+        .max    = 1,
+        .help   = "Log the MLV metadata properties (values at start, then changes).",
+        .help2  = "Off: starting the log froze on registering them (2026-12-05).",
+    },
+    {
         .name   = "Quiet",
         .priv   = &quiet,
         .max    = 3,
@@ -3189,6 +3215,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(hook_group)
     MODULE_CONFIG(quiet)
     MODULE_CONFIG(autosave)
+    MODULE_CONFIG(log_size_sel)
     MODULE_CONFIG(slow_lv_start)
     MODULE_CONFIG(stop_after_lv)
     MODULE_CONFIG(crop239)
